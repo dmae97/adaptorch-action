@@ -91,6 +91,14 @@ trusted `api-url`: it receives the AdaptOrch credential and, on submission, the
 provider credential. Provider credentials are not sent during status or evidence
 reads. Avoid running secret-bearing workflows against untrusted pull request code.
 
+## Plans, comparisons and agent discovery
+
+- **Free tier (no credit card)**: 30 Zero-Source local execution receipts/month (`adaptorch audit`) — [create a free account](https://adaptorch.com/app/signup).
+- **Hosted paid plans (14-day free trial, 15% annual savings)**: Plus `$19`/mo (300 runs), Pro `$39`/mo (600 runs + PESCO LITE routing advice), Team `$79`/mo (1,500 runs, 5 seats). No bundled free LLM; optional BYOK provider usage is billed separately — [view plans](https://adaptorch.com/app/pricing) · [pricing.txt](https://adaptorch.com/pricing.txt).
+- **Guides & comparisons**: [AI PR review tools hub](https://adaptorch.com/compare/ai-pr-review-tools/) · [AdaptOrch vs Claude Code Review](https://adaptorch.com/compare/adaptorch-vs-claude-code-review/) · [AdaptOrch vs CodeRabbit](https://adaptorch.com/compare/adaptorch-vs-coderabbit/) · [AdaptOrch vs GitHub Copilot code review](https://adaptorch.com/compare/adaptorch-vs-copilot-code-review/).
+- **Companion tools**: [dmae97/Adaptorch-MCP](https://github.com/dmae97/Adaptorch-MCP) (remote MCP server & CLI) · [dmae97/adaptorch-claude-plugin](https://github.com/dmae97/adaptorch-claude-plugin) (Claude Code plugin).
+- **Machine-readable docs**: Send `Accept: text/markdown` to any public `adaptorch.com` page or fetch [llms.txt](https://adaptorch.com/llms.txt) and [/.well-known/ai-catalog.json](https://adaptorch.com/.well-known/ai-catalog.json).
+
 ## Support and privacy
 
 Report Action bugs and unexpected output through the
