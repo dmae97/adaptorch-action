@@ -1,7 +1,9 @@
 """Sticky GitHub pull-request comment formatter and updater (stdlib only).
 
-Renders only server-reported AdaptOrch run metadata and coarse verification status.
-Contains zero evaluation, scoring, or verdict logic.
+Supports both:
+- Zero-API-Key PR Diff Guard & Size Summary mode (generic diff stats + secret alerts).
+- Remote AdaptOrch Evidence mode (server-reported run metadata and verification status).
+Contains zero proprietary scoring, tampering heuristics, or verdict algorithms.
 """
 
 from __future__ import annotations
@@ -14,8 +16,85 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from git_diff import CheckOutcome, GitDiffBundle
+
 STICKY_MARKER = "<!-- adaptorch-action-report -->"
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+
+
+def escape_annotation_prop(value: str) -> str:
+    return (
+        value.replace("%", "%25")
+        .replace("\r", "%0D")
+        .replace("\n", "%0A")
+        .replace(":", "%3A")
+        .replace(",", "%2C")
+    )
+
+
+def format_pr_guard_markdown(
+    bundle: GitDiffBundle,
+    *,
+    check_outcome: CheckOutcome | None = None,
+    blocked: bool = False,
+) -> str:
+    """Render a concise PR diff summary and secret-guard comment (zero API key mode)."""
+    badge = "ALERT" if blocked else "OK"
+    lines = [
+        STICKY_MARKER,
+        f"### AdaptOrch PR Diff Guard (`{badge}` · Size `{bundle.size_label}`)",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| PR Size | `{bundle.size_label}` (`+{bundle.additions}` / `-{bundle.deletions}`) |",
+        f"| Files Changed | `{bundle.changed_files}` (`{bundle.source_files}` source, `{bundle.test_files}` test) |",
+        f"| Secret / Sensitive Alerts | `{len(bundle.secret_alerts)}` |",
+        f"| Base Ref -> Head | `{bundle.base_ref}` -> `{bundle.head_sha[:12]}` |",
+        f"| Diff SHA-256 | `{bundle.diff_sha256[:16]}` |",
+    ]
+    if check_outcome is not None:
+        lines.append(
+            f"| Check Command | exit `{check_outcome.exit_code}` "
+            f"(`{check_outcome.duration_ms}ms`, sha `{check_outcome.stdout_sha256[:12]}`) |"
+        )
+    if bundle.source_files > 0 and bundle.test_files == 0:
+        lines.extend([
+            "",
+            "> **Note:** Source files changed with `0` test files updated in this diff.",
+        ])
+    if bundle.secret_alerts:
+        lines.extend([
+            "",
+            "#### Secret / Sensitive-File Alerts",
+            "",
+            "| Rule | Location |",
+            "| --- | --- |",
+        ])
+        for alert in bundle.secret_alerts:
+            lines.append(f"| `{alert.rule}` | `{alert.file}:{alert.line}` |")
+    if bundle.top_files:
+        lines.extend([
+            "",
+            "<details>",
+            f"<summary>Top changed files ({len(bundle.top_files)} shown)</summary>",
+            "",
+            "| File | +Added | -Deleted |",
+            "| --- | ---: | ---: |",
+        ])
+        for item in bundle.top_files:
+            lines.append(f"| `{item.path}` | `+{item.additions}` | `-{item.deletions}` |")
+        lines.extend(["", "</details>"])
+    lines.extend([
+        "",
+        "---",
+        (
+            "<sub>Free PR Diff Guard by [AdaptOrch](https://adaptorch.com) (no API key required). "
+            "Need deep AI-agent test-tampering checks & hosted verification? "
+            "Add `api-key` or get 30 free receipts/mo at [adaptorch.com](https://adaptorch.com).</sub>"
+        ),
+        "",
+    ])
+    return "\n".join(lines)
 
 
 def format_report_markdown(values: dict[str, str]) -> str:

@@ -1,7 +1,8 @@
-"""GitHub Action adapter for the public, remote-only AdaptOrch client.
+"""GitHub Action adapter for AdaptOrch PR Diff Guard (no API key) and remote API client.
 
 Zero proprietary engine algorithms, tampering heuristics, or verdict formulas live here.
-All evaluation and verification execute on the private remote AdaptOrch service.
+Without api-key, runs generic PR git diff summary + secret-leak guard + sticky PR comment.
+With api-key, submits runs (with optional sanitized git diff) to the remote AdaptOrch service.
 """
 
 from __future__ import annotations
@@ -35,8 +36,14 @@ from git_diff import (
     collect_git_diff,
     format_diff_context,
     parse_pathspecs,
+    run_check_command,
 )
-from pr_comment import format_report_markdown, post_or_update_pr_comment
+from pr_comment import (
+    escape_annotation_prop,
+    format_pr_guard_markdown,
+    format_report_markdown,
+    post_or_update_pr_comment,
+)
 
 MAX_INPUT_BYTES = 1024 * 1024
 MAX_PROMPT_BYTES = 64 * 1024
@@ -80,12 +87,12 @@ def write_output(name: str, value: str) -> None:
         output.write(f"{name}<<{delimiter}\n{value}\n{delimiter}\n")
 
 
-def write_summary(values: dict[str, str]) -> None:
+def write_summary(markdown: str) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if not path:
+    if not path or not markdown:
         return
     with open(path, "a", encoding="utf-8") as output:
-        output.write(format_report_markdown(values))
+        output.write(markdown)
 
 
 def set_output(values: dict[str, str], name: str, value: str) -> None:
@@ -152,7 +159,6 @@ def make_spec(prompt: str, spec_file: str, context_file: str) -> dict:
             result["global_context"] = read_input_file(context_file)
         return result
     try:
-        # Python otherwise accepts NaN and Infinity, which are not valid JSON.
         def reject_constant(_value: str) -> NoReturn:
             fail("The run specification must contain valid JSON.")
 
@@ -191,11 +197,109 @@ def valid_run_id(value: str, secrets: tuple[str, ...]) -> str:
     return value
 
 
-def execute(values: dict[str, str]) -> None:
-    # Fail before any network call if the runner cannot retain the recovery key.
+def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
+    """Zero-API-Key PR Diff Size Summary, Secret-Leak Guard & Sticky PR Comment."""
+    diff_base_ref = os.environ.get("AO_DIFF_BASE_REF", "")
+    diff_paths_raw = os.environ.get("AO_DIFF_PATHS", "")
+    diff_exclude_raw = os.environ.get("AO_DIFF_EXCLUDE", "")
+    diff_max_bytes = number(
+        "AO_DIFF_MAX_BYTES",
+        str(DEFAULT_DIFF_MAX_BYTES),
+        MIN_DIFF_MAX_BYTES,
+        MAX_DIFF_MAX_BYTES,
+    )
+    check_command = os.environ.get("AO_CHECK_COMMAND", "").strip()
+    fail_on_secrets = parse_bool("AO_FAIL_ON_SECRETS", default=True)
+    comment_on_pr = parse_bool("AO_COMMENT_ON_PR", default=True)
+    github_token = os.environ.get("AO_GITHUB_TOKEN", "")
+    github_api_url = os.environ.get("AO_GITHUB_API_URL", "") or "https://api.github.com"
+
+    try:
+        include_paths = parse_pathspecs(diff_paths_raw, field_name="diff-paths")
+        exclude_patterns = parse_pathspecs(diff_exclude_raw, field_name="diff-exclude")
+        bundle = collect_git_diff(
+            workspace_root(),
+            base_ref=diff_base_ref,
+            include_paths=include_paths,
+            exclude_patterns=exclude_patterns,
+            max_bytes=diff_max_bytes,
+            runtime_secrets=(github_token,),
+        )
+    except ValueError as exc:
+        fail(str(exc))
+
+    check_outcome = None
+    if check_command:
+        try:
+            check_outcome = run_check_command(workspace_root(), check_command)
+        except ValueError as exc:
+            fail(str(exc))
+
+    secret_blocked = fail_on_secrets and len(bundle.secret_alerts) > 0
+    check_failed = check_outcome is not None and check_outcome.exit_code != 0
+    blocked = secret_blocked or check_failed
+
+    set_output(values, "status", "FAILED" if blocked else "SUCCEEDED")
+    set_output(values, "diff-sha256", bundle.diff_sha256)
+    set_output(values, "diff-files", str(bundle.changed_files))
+    set_output(values, "diff-bytes", str(bundle.diff_bytes))
+    set_output(values, "diff-truncated", "true" if bundle.truncated else "false")
+    set_output(values, "pr-size", bundle.size_label)
+    set_output(values, "additions", str(bundle.additions))
+    set_output(values, "deletions", str(bundle.deletions))
+    set_output(values, "test-files", str(bundle.test_files))
+    set_output(values, "secret-alerts", str(len(bundle.secret_alerts)))
+    if check_outcome is not None:
+        set_output(values, "check-exit-code", str(check_outcome.exit_code))
+
+    level = "error" if fail_on_secrets else "warning"
+    for alert in bundle.secret_alerts:
+        safe_file = escape_annotation_prop(alert.file)
+        print(
+            f"::{level} file={safe_file},line={alert.line},"
+            f"title=AdaptOrch Secret Guard ({alert.rule})::"
+            f"Potential credential or sensitive file change detected ({alert.rule}).",
+            flush=True,
+        )
+
+    markdown = format_pr_guard_markdown(
+        bundle,
+        check_outcome=check_outcome,
+        blocked=blocked,
+    )
+    summary_holder.append(markdown)
+
+    if comment_on_pr:
+        pr_action = post_or_update_pr_comment(
+            markdown,
+            github_token=github_token,
+            github_api_url=github_api_url,
+        )
+        set_output(values, "pr-comment-action", pr_action)
+    else:
+        set_output(values, "pr-comment-action", "disabled")
+
+    print(
+        f"AdaptOrch PR Diff Guard: size={bundle.size_label}, "
+        f"files={bundle.changed_files} (+{bundle.additions}/-{bundle.deletions}), "
+        f"test_files={bundle.test_files}, secret_alerts={len(bundle.secret_alerts)}",
+        flush=True,
+    )
+
+    if secret_blocked:
+        fail(
+            f"Detected {len(bundle.secret_alerts)} potential secret or sensitive-file change(s); "
+            "remove credentials or set fail-on-secrets: false."
+        )
+    if check_failed and check_outcome is not None:
+        fail(f"check-command exited with code {check_outcome.exit_code}.")
+
+
+def execute(values: dict[str, str], summary_holder: list[str]) -> None:
+    # Fail before any network call if the runner cannot retain outputs.
     if not os.environ.get("GITHUB_OUTPUT"):
         fail("GITHUB_OUTPUT is required when running this action.")
-    token = os.environ.get("AO_API_KEY", "")
+    token = os.environ.get("AO_API_KEY", "").strip()
     provider = os.environ.get("AO_PROVIDER", "")
     model = os.environ.get("AO_PROVIDER_MODEL", "")
     provider_key = os.environ.get("AO_PROVIDER_KEY", "")
@@ -205,6 +309,22 @@ def execute(values: dict[str, str]) -> None:
     resume = os.environ.get("AO_RESUME_RUN_ID", "")
     idempotency = os.environ.get("AO_IDEMPOTENCY_KEY", "")
     report_file = os.environ.get("AO_REPORT_FILE", "")
+
+    if not token:
+        remote_only = any((
+            prompt.strip(),
+            spec_file,
+            resume,
+            provider,
+            model,
+            provider_key,
+            report_file,
+        ))
+        if remote_only:
+            fail("api-key is required for remote runs. Store it in GitHub Actions secrets.")
+        execute_pr_guard(values, summary_holder)
+        return
+
     verification = os.environ.get("AO_VERIFICATION", "") or "report"
     include_git_diff = parse_bool("AO_INCLUDE_GIT_DIFF", default=False)
     diff_base_ref = os.environ.get("AO_DIFF_BASE_REF", "")
@@ -214,8 +334,6 @@ def execute(values: dict[str, str]) -> None:
     github_token = os.environ.get("AO_GITHUB_TOKEN", "")
     github_api_url = os.environ.get("AO_GITHUB_API_URL", "") or "https://api.github.com"
 
-    if not token:
-        fail("api-key is required. Store it in GitHub Actions secrets.")
     if resume and (
         idempotency
         or context_file
@@ -249,7 +367,6 @@ def execute(values: dict[str, str]) -> None:
         MIN_DIFF_MAX_BYTES,
         MAX_DIFF_MAX_BYTES,
     )
-    # Validate report destination before a paid submission.
     target = workspace_path(report_file, new_file=True) if report_file else None
     secrets = (token, provider_key, github_token)
     spec = None if resume else make_spec(effective_prompt, spec_file, context_file)
@@ -274,6 +391,11 @@ def execute(values: dict[str, str]) -> None:
         set_output(values, "diff-files", str(bundle.changed_files))
         set_output(values, "diff-bytes", str(bundle.diff_bytes))
         set_output(values, "diff-truncated", "true" if bundle.truncated else "false")
+        set_output(values, "pr-size", bundle.size_label)
+        set_output(values, "additions", str(bundle.additions))
+        set_output(values, "deletions", str(bundle.deletions))
+        set_output(values, "test-files", str(bundle.test_files))
+        set_output(values, "secret-alerts", str(len(bundle.secret_alerts)))
 
     if idempotency:
         try:
@@ -326,9 +448,11 @@ def execute(values: dict[str, str]) -> None:
             except AdaptOrchAPIError:
                 verdict = "UNAVAILABLE"
         set_output(values, "verification-status", verdict)
+        markdown = format_report_markdown(values)
+        summary_holder.append(markdown)
         if comment_on_pr:
             pr_action = post_or_update_pr_comment(
-                format_report_markdown(values),
+                markdown,
                 github_token=github_token,
                 github_api_url=github_api_url,
             )
@@ -349,8 +473,9 @@ def execute(values: dict[str, str]) -> None:
 
 def main() -> int:
     values: dict[str, str] = {}
+    summary_holder: list[str] = []
     try:
-        execute(values)
+        execute(values, summary_holder)
         return 0
     except ActionError as error:
         print(f"::error::{error}", file=sys.stderr)
@@ -369,7 +494,8 @@ def main() -> int:
         )
     finally:
         try:
-            write_summary(values)
+            markdown = summary_holder[-1] if summary_holder else format_report_markdown(values)
+            write_summary(markdown)
         except OSError:
             print("::warning::Could not write the AdaptOrch job summary.", file=sys.stderr)
     return 1

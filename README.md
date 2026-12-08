@@ -1,123 +1,107 @@
-# AdaptOrch Run, Git Diff & PR Evidence
+# AdaptOrch PR Diff Guard & Evidence
 
-Run [AdaptOrch](https://adaptorch.com) remote verification on GitHub pull requests—with opt-in sanitized `git diff` collection and one sticky PR report comment.
+Drop-in GitHub Action for **instant PR `git diff` size summaries, accidental secret-leak protection, and one sticky PR report comment**—with **zero API key and zero signup required**. Optionally add an AdaptOrch API key to run full remote server-side verification on PR diffs.
 
-> **100% Remote-Only Thin Client (Zero Proprietary Logic in Repo)**
-> This repository ships only a stdlib-only HTTP client (`packages/adaptorch-client`), safe `git diff` plumbing (`github_action/git_diff.py`), and a sticky PR comment formatter (`github_action/pr_comment.py`). All orchestration, routing, tampering detection, evidence graphs, and verification verdicts execute exclusively on the hosted AdaptOrch service.
+## Quick start (No API key required — 3 lines)
 
-## Quick start (PR `git diff` review)
-
-Create an AdaptOrch API key at [adaptorch.com/app/api-keys](https://adaptorch.com/app/api-keys) and add `ADAPTORCH_API_KEY` to your repository secrets.
+Works immediately on any public or private repository. Nothing leaves your GitHub runner in free PR Diff Guard mode.
 
 ```yaml
-name: AdaptOrch PR Evidence
+name: PR Diff Guard
 on:
   pull_request:
 
 permissions:
   contents: read
-  pull-requests: write # optional: enables one sticky PR report comment
+  pull-requests: write # enables one sticky PR report comment
 
 jobs:
-  adaptorch:
+  diff-guard:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: dmae97/adaptorch-action@v1
-        with:
-          api-key: ${{ secrets.ADAPTORCH_API_KEY }}
-          include-git-diff: 'true'
-          verification: report
 ```
 
-### Sticky PR report comment
+### What it posts on every PR (1 sticky comment, zero spam)
 
-On `pull_request` events with `pull-requests: write`, the Action creates and updates **one** comment per PR (`<!-- adaptorch-action-report -->`) with only server-reported fields:
+The Action creates and updates **one** comment per pull request (`<!-- adaptorch-action-report -->`) plus a GitHub Step Summary:
 
 ```markdown
-### AdaptOrch Remote Evidence Report (`SUCCEEDED`)
+### AdaptOrch PR Diff Guard (`OK` · Size `S`)
 
-| Field | Reported Value |
+| Metric | Value |
 | --- | --- |
-| Run ID | `run_01j...` |
-| Execution | `SUCCEEDED` |
-| Result | `OK` |
-| Evaluation | `COMPLETED` |
-| Verification | `PASSED` |
-| Git Diff Files | `4` |
-| Git Diff Bytes | `3842` |
-| Git Diff Truncated | `false` |
-| Diff SHA-256 | `8a4f9c2e1b7d03f5` |
-
----
-Execution success is not a correctness verdict.
+| PR Size | `S` (`+64` / `-12`) |
+| Files Changed | `3` (`2` source, `1` test) |
+| Secret / Sensitive Alerts | `0` |
+| Base Ref -> Head | `origin/main` -> `9936cd9a1b2c` |
+| Diff SHA-256 | `4db798b62584fb54` |
 ```
 
-## Custom prompt, path filters, and BYOK
+- **PR Size Bucket (`XS` / `S` / `M` / `L` / `XL`)** + top 10 changed files breakdown.
+- **Secret & Sensitive-File Guard**: emits inline PR diff annotations (`::error`) and blocks merge by default (`fail-on-secrets: 'true'`) if `.env*`, `*.pem`, `*.key`, SSH keys, or leaked credentials (`sk-`, `ghp_`, `AKIA`, `PRIVATE KEY`) appear in the diff—without printing secret values.
+- **Test-Touch Visibility**: flags when source files change with `0` test files updated.
+- **Optional Check Command**: pass `check-command: pytest -q` (or `npm test`, `go test ./...`, `cargo test`) to record exit code, duration, and output SHA-256 in the same sticky PR comment.
 
-Attach a focused `git diff` subset alongside your own task prompt and optional BYOK provider credentials:
+## Optional: run a local check command (still no API key)
 
 ```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
 - uses: dmae97/adaptorch-action@v1
   with:
-    api-key: ${{ secrets.ADAPTORCH_API_KEY }}
-    provider: openai
-    provider-model: gpt-5-mini
-    provider-api-key: ${{ secrets.MODEL_PROVIDER_API_KEY }}
-    prompt: Review this PR diff for billing and auth regressions.
-    include-git-diff: 'true'
-    diff-paths: 'src/,tests/'
+    check-command: pytest -q
     diff-exclude: '*.snap,docs/*'
-    diff-max-bytes: '12288'
-    verification: required
 ```
 
-## Prompt-only or `run-spec-file` mode (no `git diff`)
+## Optional: hosted AdaptOrch remote verification (`api-key`)
 
-`include-git-diff` defaults to `'false'`. Without it, the Action never reads your repository or git history:
+Need deep AI-agent test-tampering checks, routing, and hosted evidence reports? Create an API key at [adaptorch.com/app/api-keys](https://adaptorch.com/app/api-keys) (Free tier includes 30 receipts/mo, no card required) and pass `api-key` + `include-git-diff: 'true'`:
 
 ```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
 - uses: dmae97/adaptorch-action@v1
   with:
     api-key: ${{ secrets.ADAPTORCH_API_KEY }}
-    prompt: Summarize migration risks for release 2.4.
-    context-file: docs/release-notes.md
+    include-git-diff: 'true'
     verification: report
 ```
 
+## Architecture & security boundary
+
+- **Zero proprietary engine logic in this repository**: ships only stdlib HTTP transport (`packages/adaptorch-client`), standard `git diff` plumbing + open-source credential redaction (`github_action/git_diff.py`), and a sticky PR Markdown formatter (`github_action/pr_comment.py`). All AdaptOrch algorithms and verification verdicts execute exclusively on the hosted AdaptOrch service. Enforced on every CI run by `scripts/check_public_boundary.py`.
+- **Hardened execution**: runs `git` and `check-command` with `shell=False`, `--no-ext-diff`, `--no-textconv`, strict ref/path validation, and `--` pathspec separation.
+- **Sensitive-file & secret protection**: excludes `.env*`, `*.pem`, `*.key`, SSH keys, and lockfiles from remote diff uploads, and replaces credential tokens with `[REDACTED]` before transmission.
+
 ## Inputs
 
-| Input | Required | Default | Description |
-| --- | --- | --- | --- |
-| `api-key` | Yes | — | AdaptOrch API key from Actions secrets. |
-| `include-git-diff` | No | `'false'` | Opt-in sanitized PR/commit `git diff` collection attached to `global_context`. |
-| `diff-base-ref` | No | auto | Base git ref (defaults to `origin/${GITHUB_BASE_REF}`, event base SHA, or `HEAD~1`). |
-| `diff-paths` | No | all | Comma- or newline-separated workspace-relative pathspecs to include. |
-| `diff-exclude` | No | built-in | Extra glob patterns to exclude alongside `.env*`, keys, and lockfiles. |
-| `diff-max-bytes` | No | `'12288'` | Max UTF-8 bytes of sanitized diff (`1024`–`524288`; `12288` fits the hosted 16 KiB JSON limit). |
-| `prompt` | No | default PR prompt when `include-git-diff: 'true'` | Task prompt; choose one of `prompt`, `run-spec-file`, or `resume-run-id`. |
-| `run-spec-file` | No | — | Workspace-relative JSON run specification. |
-| `context-file` | No | — | Optional workspace-relative UTF-8 context file sent with `prompt`. |
-| `resume-run-id` | No | — | Read-only observation of an existing run ID. |
-| `provider` / `provider-model` / `provider-api-key` | No | — | Optional BYOK model credentials (must be supplied together). |
-| `verification` | No | `report` | `off`, `report`, or `required` (fails unless server reports `PASSED`). |
-| `comment-on-pr` | No | `'true'` | Post or update one sticky PR comment on `pull_request` events. |
-| `github-token` | No | `${{ github.token }}` | Used only for the sticky PR comment API call. |
-| `api-url` | No | `https://adaptorch.com` | AdaptOrch API origin (HTTPS or loopback HTTP only). |
-| `idempotency-key` | No | generated UUID | Recovery UUID for safely retrying uncertain submissions. |
-| `wait-timeout-seconds` / `poll-interval-seconds` | No | `180` / `2` | Polling timeout (`1`–`3600`) and interval (`1`–`60`). |
-| `report-file` | No | — | Optional new workspace-relative path to save the terminal JSON report. |
+| Input | Default | Description |
+| --- | --- | --- |
+| `api-key` | — | Optional. Omit for free PR Diff Guard mode; set for hosted AdaptOrch runs. |
+| `check-command` | — | Optional single command (`shell=False`) to run in free PR Diff Guard mode. |
+| `fail-on-secrets` | `'true'` | Fail when secrets or sensitive files are detected in the PR diff. |
+| `include-git-diff` | `'false'` | In remote `api-key` mode, attach redacted `git diff` to `global_context`. |
+| `diff-base-ref` | auto | Base git ref (`origin/${GITHUB_BASE_REF}`, event base SHA, or `HEAD~1`). |
+| `diff-paths` / `diff-exclude` | all / built-in | Comma- or newline-separated relative pathspecs / exclude globs. |
+| `diff-max-bytes` | `'12288'` | Max UTF-8 bytes of sanitized diff (`1024`–`524288`). |
+| `comment-on-pr` | `'true'` | Create or update one sticky PR comment on `pull_request` events. |
+| `github-token` | `${{ github.token }}` | Token for sticky PR comment API call only. |
+| `prompt` / `run-spec-file` / `context-file` / `resume-run-id` | — | Remote mode run inputs (requires `api-key`). |
+| `provider` / `provider-model` / `provider-api-key` | — | Optional BYOK credentials (remote mode). |
+| `verification` | `report` | `off`, `report`, or `required` (remote mode). |
 
 ## Outputs
 
-`run-id`, `status`, `result-status`, `evaluation-status`, `verification-status`, `idempotency-key`, `report-sha256`, `diff-sha256`, `diff-files`, `diff-bytes`, `diff-truncated`, `pr-comment-action`.
+`status`, `pr-size`, `additions`, `deletions`, `test-files`, `secret-alerts`, `check-exit-code`, `diff-sha256`, `diff-files`, `diff-bytes`, `diff-truncated`, `pr-comment-action`, `run-id`, `result-status`, `evaluation-status`, `verification-status`, `idempotency-key`, `report-sha256`.
 
-## Data, security, and IP boundary
+## Links
 
-- **Opt-in diff only**: `git diff` is never collected unless `include-git-diff: 'true'`.
-- **Hardened git execution**: runs `git` with `shell=False`, `--no-ext-diff`, `--no-textconv`, strict ref validation, and `--` pathspec separation.
-- **Automatic sensitive-file & secret redaction**: excludes `.env*`, `*.pem`, `*.key`, `*credentials*`, `*secret*`, SSH keys, and lockfiles, and replaces credential tokens (`sk-`, `ghp_`, `ado_`, `AKIA`, `PRIVATE KEY`, and passed Action secret inputs) with `[REDACTED]` before upload.
-- **No engine code in repo**: enforced on every CI run by `scripts/check_public_boundary.py`.
-- **Pricing & policies**: Free ($0/mo, 30 local receipts/mo via CLI), Plus ($19/mo, 300 runs), Pro ($39/mo, 600 runs), Team ($79/mo, 1,500 runs) — see [adaptorch.com/#pricing](https://adaptorch.com/#pricing), [Security](https://adaptorch.com/security), [Privacy](https://adaptorch.com/privacy), and [Support](https://adaptorch.com/support).
+- Website & Free Tier (30 receipts/mo): [adaptorch.com](https://adaptorch.com)
+- Docs & MCP Setup: [adaptorch.com/mcp-docs](https://adaptorch.com/mcp-docs)
+- Security, Privacy & Support: [Security](https://adaptorch.com/security) · [Privacy](https://adaptorch.com/privacy) · [Support](https://adaptorch.com/support)

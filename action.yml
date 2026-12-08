@@ -1,33 +1,22 @@
-name: AdaptOrch Run, Git Diff & PR Evidence
-description: Run AdaptOrch remote verification on PR git diffs, inspect server evidence, and post one sticky PR report.
+name: AdaptOrch PR Diff Guard & Evidence
+description: PR git diff size summary, secret-leak guard & sticky PR report (no API key needed), plus optional AdaptOrch remote runs.
 author: ClassicMate
 branding:
   icon: shield
   color: red
 inputs:
   api-key:
-    description: AdaptOrch API key; pass a GitHub Actions secret.
-    required: true
-  provider:
-    description: BYOK provider name, supplied together with provider-model and provider-api-key.
+    description: Optional AdaptOrch API key for hosted remote runs. Omit to run free PR Diff Size, Secret Guard & Sticky PR Report.
     required: false
-  provider-model:
-    description: BYOK model name.
+  check-command:
+    description: Optional local check command (shell=False) to execute in free PR Diff Guard mode (e.g. pytest -q, npm test).
     required: false
-  provider-api-key:
-    description: BYOK provider key; pass a GitHub Actions secret.
+  fail-on-secrets:
+    description: Fail the workflow when potential secrets or sensitive files (.env, *.pem, *.key) appear in the PR diff.
     required: false
-  prompt:
-    description: Task prompt; optional when include-git-diff is true, otherwise choose one of prompt, run-spec-file, or resume-run-id.
-    required: false
-  run-spec-file:
-    description: Workspace-relative path to a JSON run specification.
-    required: false
-  context-file:
-    description: Optional workspace-relative UTF-8 context file to send with prompt.
-    required: false
+    default: 'true'
   include-git-diff:
-    description: Opt-in collection of sanitized PR or commit git diff attached to global_context for remote evaluation.
+    description: When api-key is set, opt-in sanitized git diff collection attached to global_context for remote evaluation.
     required: false
     default: 'false'
   diff-base-ref:
@@ -43,18 +32,36 @@ inputs:
     description: Maximum UTF-8 bytes of sanitized git diff to attach (1024 to 524288; default 12288 for hosted 16 KiB JSON limit).
     required: false
     default: '12288'
+  provider:
+    description: BYOK provider name, supplied together with provider-model and provider-api-key (remote mode only).
+    required: false
+  provider-model:
+    description: BYOK model name (remote mode only).
+    required: false
+  provider-api-key:
+    description: BYOK provider key; pass a GitHub Actions secret (remote mode only).
+    required: false
+  prompt:
+    description: Remote task prompt; optional when include-git-diff is true, otherwise choose one of prompt, run-spec-file, or resume-run-id.
+    required: false
+  run-spec-file:
+    description: Workspace-relative path to a JSON run specification (remote mode).
+    required: false
+  context-file:
+    description: Optional workspace-relative UTF-8 context file to send with prompt (remote mode).
+    required: false
   resume-run-id:
-    description: Observe an existing run instead of submitting a new one.
+    description: Observe an existing remote run instead of submitting a new one (remote mode).
     required: false
   idempotency-key:
-    description: UUID for safely recovering the same logical submission; generated if omitted.
+    description: UUID for safely recovering the same logical submission; generated if omitted (remote mode).
     required: false
   api-url:
-    description: AdaptOrch API origin; HTTPS or loopback HTTP only.
+    description: AdaptOrch API origin; HTTPS or loopback HTTP only (remote mode).
     required: false
     default: https://adaptorch.com
   wait-timeout-seconds:
-    description: Maximum time to wait for a terminal run status, from 1 to 3600 seconds.
+    description: Maximum time to wait for a terminal remote run status, from 1 to 3600 seconds.
     required: false
     default: '180'
   poll-interval-seconds:
@@ -62,14 +69,14 @@ inputs:
     required: false
     default: '2'
   verification:
-    description: off, report, or required. Required fails unless server verification is PASSED.
+    description: off, report, or required. Required fails unless remote server verification is PASSED.
     required: false
     default: report
   report-file:
-    description: Optional new workspace-relative path to save the terminal run JSON report.
+    description: Optional new workspace-relative path to save the terminal remote run JSON report.
     required: false
   comment-on-pr:
-    description: Post or update one sticky PR comment with server-reported status on pull_request events.
+    description: Post or update one sticky PR comment on pull_request events.
     required: false
     default: 'true'
   github-token:
@@ -78,38 +85,56 @@ inputs:
     default: ${{ github.token }}
 outputs:
   run-id:
-    description: ID of the submitted or resumed run.
+    description: ID of the submitted or resumed remote run (when api-key is set).
     value: ${{ steps.run.outputs.run-id }}
   status:
-    description: Run execution status; SUCCEEDED alone is not a correctness verdict.
+    description: Action status (SUCCEEDED or FAILED in free PR Guard mode; server status in remote mode).
     value: ${{ steps.run.outputs.status }}
   result-status:
-    description: Server-reported result status, when available.
+    description: Server-reported result status, when available (remote mode).
     value: ${{ steps.run.outputs.result-status }}
   evaluation-status:
-    description: Server-reported evaluation status, when available.
+    description: Server-reported evaluation status, when available (remote mode).
     value: ${{ steps.run.outputs.evaluation-status }}
   verification-status:
-    description: Server-reported verification status, NOT_REQUESTED, NOT_REPORTED, or UNAVAILABLE.
+    description: Server-reported verification status, NOT_REQUESTED, NOT_REPORTED, or UNAVAILABLE (remote mode).
     value: ${{ steps.run.outputs.verification-status }}
   idempotency-key:
-    description: Submission UUID; retain this for recovery after an uncertain response.
+    description: Submission UUID; retain this for recovery after an uncertain response (remote mode).
     value: ${{ steps.run.outputs.idempotency-key }}
   report-sha256:
-    description: SHA-256 of the downloaded report file, if requested.
+    description: SHA-256 of the downloaded report file, if requested (remote mode).
     value: ${{ steps.run.outputs.report-sha256 }}
   diff-sha256:
-    description: SHA-256 of the sanitized git diff attached when include-git-diff is true.
+    description: SHA-256 of the sanitized git diff.
     value: ${{ steps.run.outputs.diff-sha256 }}
   diff-files:
-    description: Number of changed files included in the attached git diff.
+    description: Number of changed files included in the git diff.
     value: ${{ steps.run.outputs.diff-files }}
   diff-bytes:
-    description: UTF-8 byte size of the attached git diff.
+    description: UTF-8 byte size of the sanitized git diff.
     value: ${{ steps.run.outputs.diff-bytes }}
   diff-truncated:
-    description: Whether the attached git diff was truncated to diff-max-bytes.
+    description: Whether the sanitized git diff was truncated to diff-max-bytes.
     value: ${{ steps.run.outputs.diff-truncated }}
+  pr-size:
+    description: PR diff size bucket (XS, S, M, L, or XL).
+    value: ${{ steps.run.outputs.pr-size }}
+  additions:
+    description: Total added lines across included diff files.
+    value: ${{ steps.run.outputs.additions }}
+  deletions:
+    description: Total deleted lines across included diff files.
+    value: ${{ steps.run.outputs.deletions }}
+  test-files:
+    description: Count of modified test files detected by path convention.
+    value: ${{ steps.run.outputs.test-files }}
+  secret-alerts:
+    description: Count of detected credential patterns or sensitive-file edits.
+    value: ${{ steps.run.outputs.secret-alerts }}
+  check-exit-code:
+    description: Exit code of optional check-command in free PR Diff Guard mode.
+    value: ${{ steps.run.outputs.check-exit-code }}
   pr-comment-action:
     description: Sticky PR comment outcome (created, updated, skipped, or disabled).
     value: ${{ steps.run.outputs.pr-comment-action }}
@@ -121,6 +146,8 @@ runs:
       env:
         ADAPTORCH_ACTION_PATH: ${{ github.action_path }}
         AO_API_KEY: ${{ inputs.api-key }}
+        AO_CHECK_COMMAND: ${{ inputs.check-command }}
+        AO_FAIL_ON_SECRETS: ${{ inputs.fail-on-secrets }}
         AO_PROVIDER: ${{ inputs.provider }}
         AO_PROVIDER_MODEL: ${{ inputs.provider-model }}
         AO_PROVIDER_KEY: ${{ inputs.provider-api-key }}
