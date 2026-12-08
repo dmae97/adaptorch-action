@@ -384,6 +384,23 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("without shell operators", proc.stderr)
 
+    def test_context_aware_conversion_bridge_for_zero_test_and_large_prs(self) -> None:
+        self._git("checkout", "-b", "feat/zero-test-bridge")
+        (self.repo / "src" / "billing.py").write_text("PRICE = 49\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "edit source without tests")
+
+        proc, out = self.run_action(
+            AO_API_KEY="",
+            AO_DIFF_BASE_REF="main",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out["test-files"], "0")
+        body = str(self.gh.comments[-1]["body"])
+        self.assertIn("utm_campaign=zero-test-edit", body)
+        self.assertIn("assert True", body)
+        self.assertIn("30 free local receipts/mo", body)
+
 
 if __name__ == "__main__":
     unittest.main()
