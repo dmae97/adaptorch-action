@@ -26,6 +26,21 @@ jobs:
         run: python3 scripts/check_public_boundary.py
       - name: Run action and git-diff integration tests
         run: python3 -m unittest discover -s github_action/tests -v
+      - id: pr_guard
+        name: Run free PR Diff Guard mode (no API key)
+        uses: ./
+        with:
+          comment-on-pr: 'false'
+      - name: Check free PR Diff Guard outputs
+        shell: bash
+        env:
+          PR_STATUS: ${{ steps.pr_guard.outputs.status }}
+          PR_SIZE: ${{ steps.pr_guard.outputs.pr-size }}
+          DIFF_SHA: ${{ steps.pr_guard.outputs.diff-sha256 }}
+        run: |
+          [[ "$PR_STATUS" == "SUCCEEDED" ]]
+          [[ -n "$PR_SIZE" ]]
+          [[ "${#DIFF_SHA}" -eq 64 ]]
       - id: fixture
         name: Start loopback control-plane fixture
         shell: bash
