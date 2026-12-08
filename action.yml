@@ -1,5 +1,5 @@
 name: AdaptOrch PR Diff Guard & Evidence
-description: PR git diff size summary, secret-leak guard & sticky PR report (no API key needed), plus optional AdaptOrch remote runs.
+description: 'Guard Claude Code, Cursor & Copilot PRs; catch oversized diffs, 0-test edits & leaked secrets in 3 lines (no API key).'
 author: ClassicMate
 branding:
   icon: shield

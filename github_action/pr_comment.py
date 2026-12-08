@@ -87,14 +87,38 @@ def format_pr_guard_markdown(
     lines.extend([
         "",
         "---",
-        (
-            "<sub>Free PR Diff Guard by [AdaptOrch](https://adaptorch.com) (no API key required). "
-            "Need deep AI-agent test-tampering checks & hosted verification? "
-            "Add `api-key` or get 30 free receipts/mo at [adaptorch.com](https://adaptorch.com).</sub>"
-        ),
+        _pr_guard_bridge_footer(bundle),
         "",
     ])
     return "\n".join(lines)
+
+
+def _pr_guard_bridge_footer(bundle: GitDiffBundle) -> str:
+    """Return a context-aware single-line upgrade bridge for free PR Diff Guard mode."""
+    base_url = "https://adaptorch.com/?utm_source=github-action&utm_medium=pr-comment"
+    if bundle.secret_alerts:
+        return (
+            "<sub>Blocked potential secret or sensitive-file changes before merge. "
+            "Need deep AI-agent test-tampering checks (`assert True`, `it.skip`, deleted "
+            f"assertions) & hosted verification? [30 free receipts/mo →]({base_url}&utm_campaign=secret-alert)</sub>"
+        )
+    if bundle.source_files > 0 and bundle.test_files == 0:
+        return (
+            "<sub>Source files changed with `0` test files updated. "
+            "Catch AI agents faking green tests (`assert True`, `it.skip`, 0 tests run) "
+            f"with [30 free local receipts/mo at adaptorch.com →]({base_url}&utm_campaign=zero-test-edit)</sub>"
+        )
+    if bundle.size_label in {"L", "XL"}:
+        return (
+            f"<sub>Large PR (`{bundle.size_label}`) detected. "
+            "Add deep AI-agent test-tampering checks (`assert True`, `it.skip`, deleted assertions) "
+            f"with [30 free receipts/mo at adaptorch.com →]({base_url}&utm_campaign=large-pr)</sub>"
+        )
+    return (
+        "<sub>Free AI Agent PR Diff Guard by [AdaptOrch](https://adaptorch.com) (no API key). "
+        "Want deep test-tampering checks & hosted verification? "
+        f"Add `api-key` or get [30 free receipts/mo →]({base_url}&utm_campaign=clean-pr)</sub>"
+    )
 
 
 def format_report_markdown(values: dict[str, str]) -> str:
