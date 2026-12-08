@@ -58,3 +58,19 @@ jobs:
           [[ "$RUN_ID" == "mock-run" ]]
           [[ "$RUN_STATUS" == "SUCCEEDED" ]]
           [[ "$VERIFICATION" == "PASSED" ]]
+      - id: local_audit
+        name: Run Zero-Source local audit mode (no API key)
+        uses: ./
+        with:
+          test-command: python3 -m unittest discover -s github_action/tests -v
+          comment-on-pr: 'false'
+      - name: Check local audit outputs
+        shell: bash
+        env:
+          AUDIT_STATUS: ${{ steps.local_audit.outputs.audit-status }}
+          UPLOADED: ${{ steps.local_audit.outputs.uploaded-source-bytes }}
+          TESTS_RUN: ${{ steps.local_audit.outputs.tests-executed }}
+        run: |
+          [[ "$AUDIT_STATUS" == "PASS" ]]
+          [[ "$UPLOADED" == "0" ]]
+          [[ "$TESTS_RUN" -gt 0 ]]

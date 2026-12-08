@@ -16,9 +16,11 @@ ALLOWED = {
     "LICENSE",
     "README.md",
     "action.yml",
+    "github_action/local_audit.py",
     "github_action/main.py",
     "github_action/tests/mock_server.py",
     "github_action/tests/test_action.py",
+    "github_action/tests/test_local_audit.py",
     "scripts/check_public_boundary.py",
     *(CLIENT + name for name in (
         "__init__.py", "client.py", "config.py", "errors.py", "json_limits.py",
@@ -79,7 +81,8 @@ def main() -> int:
                     names = [node.module]
                 for module in names:
                     root = module.split(".", 1)[0]
-                    if root != "adaptorch_client" and root not in sys.stdlib_module_names:
+                    internal = {"adaptorch_client", "local_audit"}
+                    if root not in internal and root not in sys.stdlib_module_names:
                         errors.append(f"non-client or non-stdlib import: {relative}")
     missing = ALLOWED - found
     errors.extend(f"missing reviewed file: {path}" for path in sorted(missing))

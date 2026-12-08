@@ -1,77 +1,125 @@
-name: AdaptOrch Run and Evidence
-description: Run an AdaptOrch task in GitHub Actions and inspect its execution and verification status.
+name: AdaptOrch Zero-Source Test Audit & Receipts
+description: Catch AI coding agents faking test passes (0 tests run, assert True, it.skip) in PRs. Zero-Source, no API key needed.
 author: ClassicMate
 branding:
-  icon: layers
-  color: blue
+  icon: shield
+  color: red
 inputs:
+  mode:
+    description: Execution mode — auto (default; runs local Zero-Source audit when test-command is set, otherwise hosted run), audit, or run.
+    required: false
+    default: auto
+  test-command:
+    description: Local test command to verify in Zero-Source audit mode (e.g. pytest -q, npx vitest run, node --test). No API key needed.
+    required: false
+  base-ref:
+    description: Base git ref for PR diff tampering scan (defaults to origin/${GITHUB_BASE_REF} on pull_request, or HEAD~1).
+    required: false
+  claim-tests-passed:
+    description: Fail when zero tests execute (including pytest exit 5) despite a green-test claim.
+    required: false
+    default: 'true'
+  fail-on:
+    description: Verdict threshold that fails the workflow step — hold (default, fails on FAIL or HOLD), fail, or none (report only).
+    required: false
+    default: hold
+  annotate:
+    description: Emit inline GitHub PR diff annotations on tampered test lines.
+    required: false
+    default: 'true'
+  comment-on-pr:
+    description: Post or update a single sticky Execution Receipt comment on pull requests (requires pull-requests write permission).
+    required: false
+    default: 'true'
+  github-token:
+    description: GitHub token used only for posting/updating the sticky PR receipt comment.
+    required: false
+    default: ${{ github.token }}
   api-key:
-    description: AdaptOrch API key; pass a GitHub Actions secret.
-    required: true
+    description: AdaptOrch API key (required only in hosted run mode; not needed for Zero-Source local audit).
+    required: false
   provider:
-    description: BYOK provider name, supplied together with provider-model and provider-api-key.
+    description: BYOK provider name for hosted run mode, supplied together with provider-model and provider-api-key.
     required: false
   provider-model:
-    description: BYOK model name.
+    description: BYOK model name for hosted run mode.
     required: false
   provider-api-key:
-    description: BYOK provider key; pass a GitHub Actions secret.
+    description: BYOK provider key for hosted run mode; pass a GitHub Actions secret.
     required: false
   prompt:
-    description: Task prompt; choose exactly one of prompt, run-spec-file, or resume-run-id.
+    description: Task prompt for hosted run mode; choose exactly one of prompt, run-spec-file, or resume-run-id.
     required: false
   run-spec-file:
-    description: Workspace-relative path to a JSON run specification.
+    description: Workspace-relative path to a JSON run specification for hosted run mode.
     required: false
   context-file:
-    description: Optional workspace-relative UTF-8 context file to send with prompt.
+    description: Optional workspace-relative UTF-8 context file to send with prompt in hosted run mode.
     required: false
   resume-run-id:
-    description: Observe an existing run instead of submitting a new one.
+    description: Observe an existing hosted run instead of submitting a new one.
     required: false
   idempotency-key:
-    description: UUID for safely recovering the same logical submission; generated if omitted.
+    description: UUID for safely recovering the same logical hosted submission; generated if omitted.
     required: false
   api-url:
-    description: AdaptOrch API origin; HTTPS or loopback HTTP only.
+    description: AdaptOrch API origin for hosted run mode; HTTPS or loopback HTTP only.
     required: false
     default: https://adaptorch.com
   wait-timeout-seconds:
-    description: Maximum time to wait for a terminal run status, from 1 to 3600 seconds.
+    description: Maximum time to wait (seconds), from 1 to 3600.
     required: false
     default: '180'
   poll-interval-seconds:
-    description: Time between status reads, from 1 to 60 seconds.
+    description: Time between status reads in hosted run mode, from 1 to 60 seconds.
     required: false
     default: '2'
   verification:
-    description: off, report, or required. Required fails unless verification is PASSED.
+    description: Hosted run verification policy — off, report, or required.
     required: false
     default: report
   report-file:
-    description: Optional new workspace-relative path to save the terminal run JSON report.
+    description: Optional new workspace-relative path to save the JSON receipt or terminal run report.
     required: false
 outputs:
+  audit-status:
+    description: Zero-Source local audit verdict — PASS, HOLD (test tampering detected), or FAIL (zero tests run / command failed).
+    value: ${{ steps.run.outputs.audit-status }}
+  finding-codes:
+    description: Comma-separated finding codes detected during local audit.
+    value: ${{ steps.run.outputs.finding-codes }}
+  tests-executed:
+    description: Observed number of tests executed (-1 if runner output format was unrecognized).
+    value: ${{ steps.run.outputs.tests-executed }}
+  receipt-sha256:
+    description: Deterministic SHA-256 digest of the Zero-Source JSON execution receipt.
+    value: ${{ steps.run.outputs.receipt-sha256 }}
+  uploaded-source-bytes:
+    description: Source bytes uploaded during local audit (always 0).
+    value: ${{ steps.run.outputs.uploaded-source-bytes }}
+  pr-comment-action:
+    description: Sticky PR comment outcome (created, updated, disabled, or skipped_*).
+    value: ${{ steps.run.outputs.pr-comment-action }}
   run-id:
-    description: ID of the submitted or resumed run.
+    description: ID of the submitted or resumed hosted run.
     value: ${{ steps.run.outputs.run-id }}
   status:
-    description: Run execution status; SUCCEEDED alone is not a correctness verdict.
+    description: Audit verdict (in audit mode) or hosted run execution status.
     value: ${{ steps.run.outputs.status }}
   result-status:
-    description: Server-reported result status, when available.
+    description: Server-reported result status in hosted run mode.
     value: ${{ steps.run.outputs.result-status }}
   evaluation-status:
-    description: Server-reported evaluation status, when available.
+    description: Server-reported evaluation status in hosted run mode.
     value: ${{ steps.run.outputs.evaluation-status }}
   verification-status:
-    description: Evidence verification status, NOT_REQUESTED, NOT_REPORTED, or UNAVAILABLE.
+    description: Hosted evidence verification status, NOT_REQUESTED, NOT_REPORTED, or UNAVAILABLE.
     value: ${{ steps.run.outputs.verification-status }}
   idempotency-key:
-    description: Submission UUID; retain this for recovery after an uncertain response.
+    description: Hosted submission UUID; retain this for recovery after an uncertain response.
     value: ${{ steps.run.outputs.idempotency-key }}
   report-sha256:
-    description: SHA-256 of the downloaded report file, if requested.
+    description: SHA-256 of the saved JSON receipt or downloaded report file, if requested.
     value: ${{ steps.run.outputs.report-sha256 }}
 runs:
   using: composite
@@ -80,6 +128,14 @@ runs:
       shell: bash
       env:
         ADAPTORCH_ACTION_PATH: ${{ github.action_path }}
+        AO_MODE: ${{ inputs.mode }}
+        AO_TEST_COMMAND: ${{ inputs.test-command }}
+        AO_BASE_REF: ${{ inputs.base-ref }}
+        AO_CLAIM_TESTS_PASSED: ${{ inputs.claim-tests-passed }}
+        AO_FAIL_ON: ${{ inputs.fail-on }}
+        AO_ANNOTATE: ${{ inputs.annotate }}
+        AO_COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
+        AO_GITHUB_TOKEN: ${{ inputs.github-token }}
         AO_API_KEY: ${{ inputs.api-key }}
         AO_PROVIDER: ${{ inputs.provider }}
         AO_PROVIDER_MODEL: ${{ inputs.provider-model }}

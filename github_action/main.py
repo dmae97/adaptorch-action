@@ -13,14 +13,22 @@ from typing import NoReturn
 
 # Use the client checked out with the action's exact Git ref, without installing
 # a package or importing anything from the private engine.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/adaptorch-client/src"))
+ACTION_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(ACTION_DIR))
+sys.path.insert(0, str(ACTION_DIR.parent / "packages/adaptorch-client/src"))
 
-from adaptorch_client import (  # noqa: E402
+from adaptorch_client import (
     AdaptOrchAPIError,
     AdaptOrchClient,
     ClientConfig,
     PollPolicy,
     ProviderCredential,
+)
+from local_audit import (
+    emit_annotations,
+    format_markdown_receipt,
+    post_or_update_pr_comment,
+    run_local_audit,
 )
 
 MAX_INPUT_BYTES = 1024 * 1024
@@ -153,10 +161,116 @@ def valid_run_id(value: str, secrets: tuple[str, ...]) -> str:
     return value
 
 
-def execute(values: dict[str, str]) -> None:
+def parse_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    fail(f"{name} must be true or false.")
+
+
+def write_summary_markdown(markdown: str) -> None:
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as output:
+        output.write(markdown)
+        if not markdown.endswith("\n"):
+            output.write("\n")
+
+
+def execute_local_audit(values: dict[str, str]) -> str:
+    workspace_raw = os.environ.get("GITHUB_WORKSPACE", "").strip()
+    if not workspace_raw:
+        fail("GITHUB_WORKSPACE is required when running local audit mode.")
+    workspace = Path(workspace_raw).resolve()
+    test_command = os.environ.get("AO_TEST_COMMAND", "").strip()
+    if not test_command:
+        fail("test-command is required in audit mode (for example: pytest -q).")
+    base_ref = os.environ.get("AO_BASE_REF", "").strip()
+    claim_passed = parse_bool("AO_CLAIM_TESTS_PASSED", True)
+    fail_on = (os.environ.get("AO_FAIL_ON", "").strip().lower() or "hold")
+    if fail_on not in {"hold", "fail", "none"}:
+        fail("fail-on must be hold, fail, or none.")
+    annotate = parse_bool("AO_ANNOTATE", True)
+    comment_on_pr = parse_bool("AO_COMMENT_ON_PR", True)
+    timeout = number("AO_WAIT_TIMEOUT", "180", 1, 3600)
+    report_file = os.environ.get("AO_REPORT_FILE", "").strip()
+    target = workspace_path(report_file, new_file=True) if report_file else None
+
+    try:
+        result = run_local_audit(
+            workspace,
+            test_command=test_command,
+            base_ref=base_ref,
+            claim_tests_passed=claim_passed,
+            timeout_seconds=timeout,
+        )
+    except ValueError as exc:
+        fail(str(exc))
+
+    set_output(values, "audit-status", result.status)
+    set_output(values, "status", result.status)
+    set_output(values, "finding-codes", ",".join(result.finding_codes))
+    set_output(
+        values,
+        "tests-executed",
+        str(result.tests_executed) if result.tests_executed is not None else "-1",
+    )
+    set_output(values, "receipt-sha256", result.receipt_sha256)
+    set_output(values, "uploaded-source-bytes", str(result.uploaded_source_bytes))
+
+    if target is not None:
+        encoded = (json.dumps(result.receipt_payload, indent=2) + "\n").encode("utf-8")
+        try:
+            with target.open("xb") as output:
+                output.write(encoded)
+        except OSError:
+            fail("Could not create the requested report file.")
+        set_output(values, "report-sha256", result.receipt_sha256)
+
+    if annotate and result.findings:
+        emit_annotations(result, fail_on=fail_on)
+
+    markdown = format_markdown_receipt(result)
+    if comment_on_pr:
+        gh_token = os.environ.get("AO_GITHUB_TOKEN", "").strip()
+        comment_state = post_or_update_pr_comment(markdown, github_token=gh_token)
+        set_output(values, "pr-comment-action", comment_state)
+    else:
+        set_output(values, "pr-comment-action", "disabled")
+
+    print(
+        f"AdaptOrch Zero-Source audit verdict: {result.status} "
+        f"(tests_executed={result.tests_executed}, findings={len(result.findings)}, "
+        f"uploaded_source_bytes=0, sha256={result.receipt_sha256[:16]})",
+        flush=True,
+    )
+
+    should_fail = (
+        (fail_on == "hold" and result.status in {"HOLD", "FAIL"})
+        or (fail_on == "fail" and result.status == "FAIL")
+    )
+    if should_fail:
+        write_summary_markdown(markdown)
+        codes = ", ".join(result.finding_codes) if result.finding_codes else result.status
+        fail(f"AdaptOrch audit verdict {result.status}: {codes}.")
+    return markdown
+
+
+def execute(values: dict[str, str]) -> str | None:
     # Fail before any network call if the runner cannot retain the recovery key.
     if not os.environ.get("GITHUB_OUTPUT"):
         fail("GITHUB_OUTPUT is required when running this action.")
+    mode = (os.environ.get("AO_MODE", "").strip().lower() or "auto")
+    if mode not in {"auto", "audit", "run"}:
+        fail("mode must be auto, audit, or run.")
+    has_test_cmd = bool(os.environ.get("AO_TEST_COMMAND", "").strip())
+    if mode == "audit" or (mode == "auto" and has_test_cmd):
+        return execute_local_audit(values)
     token = os.environ.get("AO_API_KEY", "")
     provider = os.environ.get("AO_PROVIDER", "")
     model = os.environ.get("AO_PROVIDER_MODEL", "")
@@ -245,12 +359,14 @@ def execute(values: dict[str, str]) -> None:
             set_output(values, "report-sha256", report.sha256)
         if verification == "required" and verdict != "PASSED":
             fail("Verification was not reported as PASSED; check the run evidence.")
+    return None
 
 
 def main() -> int:
     values: dict[str, str] = {}
+    summary_markdown: str | None = None
     try:
-        execute(values)
+        summary_markdown = execute(values)
         return 0
     except ActionError as error:
         print(f"::error::{error}", file=sys.stderr)
@@ -269,7 +385,10 @@ def main() -> int:
         )
     finally:
         try:
-            write_summary(values)
+            if summary_markdown is not None:
+                write_summary_markdown(summary_markdown)
+            elif "audit-status" not in values:
+                write_summary(values)
         except OSError:
             print("::warning::Could not write the AdaptOrch job summary.", file=sys.stderr)
     return 1

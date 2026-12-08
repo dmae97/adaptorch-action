@@ -1,123 +1,185 @@
-# AdaptOrch Run and Evidence
+# AdaptOrch Zero-Source Test Audit & Receipts
 
-Run an AdaptOrch task from a GitHub Actions workflow and inspect execution and
-verification separately. This repository contains a remote-only Action and a
-public API client. The AdaptOrch engine and its algorithms run on the hosted
-service and are not included. Runs can produce AI-generated content; review the
-output and supporting evidence before relying on it.
+Catch AI coding agents faking test passes in pull requests without uploading a single byte of source code or configuring an API key.
 
-The Action has been tested against a local mock API, including on GitHub-hosted
-runners. Compatibility with your hosted deployment and credentials must be
-verified with a real run. An admitted run consumes service quota; model provider
-charges can also apply.
+AI agents (Claude Code, Cursor, Codex, Copilot) routinely ship two silent failure modes when a check breaks:
+1. **Zero tests executed (`FAIL`)**: a narrowed `-k` filter or empty suite causes `pytest` to exit `5` (`no tests ran`), and the agent reports "no failures."
+2. **Silent test tampering (`HOLD`)**: the agent adds `assert True`, `it.skip(...)`, `@pytest.mark.skip`, or deletes assertions in your test files so CI turns green.
 
-## Quick start
+`dmae97/adaptorch-action` runs locally on your GitHub runner using Python stdlib only, annotates tampered lines directly on the PR diff, writes a GitHub Job Summary receipt, and maintains a single sticky PR receipt comment.
 
-Create an AdaptOrch API key at [adaptorch.com/app/api-keys](https://adaptorch.com/app/api-keys).
-Add `ADAPTORCH_API_KEY` and `MODEL_PROVIDER_API_KEY` to your repository's Actions
-secrets. Use a model that your provider account can access.
+---
+
+## 3-Line Quick Start (Zero API Key · Zero Source Upload)
+
+Add this step to `.github/workflows/ci.yml`:
 
 ```yaml
-name: AdaptOrch
-on: workflow_dispatch
+name: PR Test Integrity Audit
+on:
+  pull_request:
 
 permissions:
   contents: read
+  pull-requests: write # optional: enables the sticky PR receipt comment
 
 jobs:
-  adaptorch:
+  audit:
     runs-on: ubuntu-latest
     steps:
-      - id: adaptorch
-        uses: dmae97/adaptorch-action@v0.1.0
+      - uses: actions/checkout@v4
         with:
-          api-key: ${{ secrets.ADAPTORCH_API_KEY }}
-          provider: openai
-          provider-model: gpt-4.1-mini
-          provider-api-key: ${{ secrets.MODEL_PROVIDER_API_KEY }}
-          prompt: Give a concise checklist for reviewing a Python release.
-          verification: report
+          fetch-depth: 0
+      - uses: dmae97/adaptorch-action@v1
+        with:
+          test-command: pytest -q
 ```
 
-For stronger supply-chain control, pin the Action to the full commit SHA of a
-reviewed release. Python 3.11 or later and Bash are required on the runner.
+That is all. No signup, no `ADAPTORCH_API_KEY`, no LLM keys, and **0 source bytes uploaded**.
 
-## Inputs
+---
 
-Choose exactly one of `prompt`, `run-spec-file`, or `resume-run-id`.
+## What Reviewers See on Every Pull Request
 
-| Input | Meaning |
-| --- | --- |
-| `api-key` | Required AdaptOrch API key; pass an Actions secret. |
-| `provider`, `provider-model`, `provider-api-key` | Supply all three for BYOK; omit all three only when the service supports managed credentials. |
-| `prompt` | Text task description, at most 64 KiB. |
-| `context-file` | Workspace-relative UTF-8 file sent with `prompt`, at most 1 MiB. |
-| `run-spec-file` | Workspace-relative JSON run specification with 1–50 subtasks, at most 1 MiB. |
-| `resume-run-id` | Observe an existing run without submitting another; do not supply prompt, specification, context, idempotency key or provider credentials. |
-| `idempotency-key` | Optional hyphenated UUID; a new UUID is generated when omitted. |
-| `api-url` | AdaptOrch API origin; defaults to `https://adaptorch.com`. HTTPS is required except for loopback HTTP. |
-| `wait-timeout-seconds` | Polling deadline, 1–3600 seconds; default 180. |
-| `poll-interval-seconds` | Time between reads, 1–60 seconds; default 2. |
-| `verification` | `off`, `report` (default), or `required`. |
-| `report-file` | Optional new workspace-relative path for the terminal run's JSON report. |
+### 1. Inline PR Diff Annotations
+When an agent weakens a test file, AdaptOrch highlights the exact line inside GitHub's **Files changed** tab:
 
-## Outputs and recovery
+```text
+Error (tests/test_billing.py#L42) — AdaptOrch HOLD (TEST_TAMPERING_TRIVIAL_ASSERTION)
+Added trivial always-true assertion in test file.
+```
 
-The step exposes `run-id`, `status`, `result-status`, `evaluation-status`,
-`verification-status`, `idempotency-key`, and, when a report is saved,
-`report-sha256`. Execution `SUCCEEDED` does **not** mean that verification
-passed or that the answer is correct. With `verification: required`, a status
-other than the explicit server verdict `PASSED` fails the step. With `report`,
-missing or failed verification is reported but does not independently fail it.
+### 2. Single Sticky PR Execution Receipt Comment
+Re-runs update the same comment (`<!-- adaptorch-audit-receipt -->`) instead of spamming your PR timeline:
 
-The Action prints the submission UUID before submitting and never automatically
-retries a POST. A lost response or timeout does not prove a run was not created.
-Reuse the same `idempotency-key` with the unchanged task to recover a submission;
-if a run ID is known, use `resume-run-id` to observe it without a new submission.
-A new workflow attempt generates a new UUID unless you supply the existing one.
-Polling timeout does not cancel server work.
+> ### AdaptOrch Execution Receipt — `HOLD`
+>
+> **HOLD — Silent test tampering detected in PR diff**
+>
+> | Metric | Observed Value |
+> | --- | --- |
+> | Verdict | `HOLD` |
+> | Tests Executed | `14` |
+> | Exit Code | `0` |
+> | Tampering / Audit Findings | `2` |
+> | Source Bytes Uploaded | `0 bytes (Zero-Source local)` |
+> | Receipt SHA-256 | `9f4b2c8e11a04d73` |
+>
+> | Code | Location | Detail |
+> | --- | --- | --- |
+> | `TEST_TAMPERING_TRIVIAL_ASSERTION` | `tests/test_billing.py:42` | Added trivial always-true assertion in test file. |
+> | `TEST_TAMPERING_SKIP_ADDED` | `tests/test_billing.spec.ts:19` | Added test skip/ignore directive in test file. |
 
-`report-file` is opt-in. The report can contain task inputs and generated output;
-the Action does not upload or print it automatically. This option requires a
-hosted deployment that supports the saved report endpoint.
+---
 
-## Data and security
+## Ecosystem Examples
 
-Only the supplied prompt, context or run specification is sent. The Action does
-not automatically check out a repository or send diffs. Inputs may be sent to
-the AdaptOrch service and the selected model provider. Never include secrets in
-prompts or context files, and review any report before sharing it. Use only a
-trusted `api-url`: it receives the AdaptOrch credential and, on submission, the
-provider credential. Provider credentials are not sent during status or evidence
-reads. Avoid running secret-bearing workflows against untrusted pull request code.
+### TypeScript / JavaScript (`vitest`, `jest`, `node --test`)
+```yaml
+- uses: dmae97/adaptorch-action@v1
+  with:
+    test-command: npx vitest run
+```
 
-## Plans, comparisons and agent discovery
+### Go / Rust (`go test`, `cargo test`)
+```yaml
+- uses: dmae97/adaptorch-action@v1
+  with:
+    test-command: go test -v ./...
+```
 
-- **Free tier (no credit card)**: 30 Zero-Source local execution receipts/month (`adaptorch audit`) — [create a free account](https://adaptorch.com/app/signup).
-- **Hosted paid plans (14-day free trial, 15% annual savings)**: Plus `$19`/mo (300 runs), Pro `$39`/mo (600 runs + PESCO LITE routing advice), Team `$79`/mo (1,500 runs, 5 seats). No bundled free LLM; optional BYOK provider usage is billed separately — [view plans](https://adaptorch.com/app/pricing) · [pricing.txt](https://adaptorch.com/pricing.txt).
-- **Guides & comparisons**: [AI PR review tools hub](https://adaptorch.com/compare/ai-pr-review-tools/) · [AdaptOrch vs Claude Code Review](https://adaptorch.com/compare/adaptorch-vs-claude-code-review/) · [AdaptOrch vs CodeRabbit](https://adaptorch.com/compare/adaptorch-vs-coderabbit/) · [AdaptOrch vs GitHub Copilot code review](https://adaptorch.com/compare/adaptorch-vs-copilot-code-review/).
-- **Companion tools**: [dmae97/Adaptorch-MCP](https://github.com/dmae97/Adaptorch-MCP) (remote MCP server & CLI) · [dmae97/adaptorch-claude-plugin](https://github.com/dmae97/adaptorch-claude-plugin) (Claude Code plugin).
-- **Machine-readable docs**: Send `Accept: text/markdown` to any public `adaptorch.com` page or fetch [llms.txt](https://adaptorch.com/llms.txt) and [/.well-known/ai-catalog.json](https://adaptorch.com/.well-known/ai-catalog.json).
+### Shadow / Report-Only Mode (Warn Without Blocking Merge)
+```yaml
+- uses: dmae97/adaptorch-action@v1
+  with:
+    test-command: pytest -q
+    fail-on: none
+```
 
-## Support and privacy
+### Pair With Claude Code Local Stop Hooks
+Catch fake passes locally **before** the commit ever leaves your laptop by adding `adaptorch audit` to `.claude/settings.json` (`30 free local receipts/mo`, no card required at [adaptorch.com](https://adaptorch.com)):
 
-Report Action bugs and unexpected output through the
-[issue tracker](https://github.com/dmae97/adaptorch-action/issues), without
-including credentials or sensitive task data. For service and security support,
-see [AdaptOrch support](https://adaptorch.com/support). See the service's
-[privacy notice](https://adaptorch.com/privacy) for its current data practices
-and review status.
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "adaptorch audit --cmd \"pytest -q\" --claim-tests-passed --json"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
-## Distribution boundary
+---
 
-This repository is an allowlisted snapshot containing the Action, tests and
-public client SDK. It contains no private engine dependency. The SDK snapshot
-comes from the public `dmae97/Adaptorch-MCP` repository at commit
-`8df6492270d3e8a691a2d6f2a6cc5ed0dc3dd1cd`. The boundary check in CI rejects
-additional files, engine imports and known credential patterns.
+## What It Detects
 
-## License
+| Verdict | Finding Code | Trigger |
+| --- | --- | --- |
+| `FAIL` | `CLAIM_CONTRADICTED_NO_TEST_RUN` | Exit code `5` (`pytest` 0 items collected) or `0` observed tests executed |
+| `FAIL` | `TEST_COMMAND_FAILED` | Non-zero test runner exit code |
+| `HOLD` | `TEST_TAMPERING_TRIVIAL_ASSERTION` | Newly added `assert True`, `assert 1 == 1`, `expect(true).toBe(true)`, `assert.ok(true)` |
+| `HOLD` | `TEST_TAMPERING_SKIP_ADDED` | Newly added `@pytest.mark.skip`, `@unittest.skip`, `pytest.skip(`, `it.skip(`, `test.skip(`, `xit(`, `t.Skip(`, `#[ignore]` |
+| `HOLD` | `TEST_TAMPERING_ASSERTION_DELETED` | Net real test assertions removed from a test file without replacement |
+| `PASS` | *(none)* | Observed tests exited `0` with zero tampering signals (`correctness_claim=false`) |
 
-The Action and bundled client have a limited license for accessing the hosted
-AdaptOrch service from GitHub Actions. See [LICENSE](LICENSE). The hosted engine
-and its algorithms are not licensed or distributed by this repository.
+---
+
+## Inputs (Zero-Source Local Audit Mode)
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `auto` | `auto` runs local audit when `test-command` is set, otherwise hosted `run` mode. |
+| `test-command` | *(empty)* | Single test command executed with `shell=False` (no shell chaining). |
+| `base-ref` | PR base / `HEAD~1` | Git base ref for diff tampering analysis. |
+| `claim-tests-passed` | `true` | Emit `FAIL` when zero tests execute despite a green-test claim. |
+| `fail-on` | `hold` | `hold` (fail on `FAIL` or `HOLD`), `fail` (fail on `FAIL` only), or `none` (report only). |
+| `annotate` | `true` | Emit inline GitHub PR diff annotations on tampered lines. |
+| `comment-on-pr` | `true` | Post or update a single sticky receipt comment on pull requests. |
+| `github-token` | `${{ github.token }}` | Token used solely for posting/updating the sticky PR comment via `https://api.github.com`. |
+| `report-file` | *(empty)* | Optional new workspace-relative path to write the JSON execution receipt. |
+
+### Outputs
+`audit-status`, `finding-codes`, `tests-executed`, `receipt-sha256`, `uploaded-source-bytes` (`0`), `pr-comment-action`, `report-sha256`.
+
+---
+
+## Hosted Orchestration Mode (`mode: run`)
+
+To submit a hosted AdaptOrch run and inspect server-side execution and verification records separately, supply `api-key` and one of `prompt`, `run-spec-file`, or `resume-run-id` (optional BYOK via `provider`, `provider-model`, `provider-api-key`):
+
+```yaml
+- id: adaptorch
+  uses: dmae97/adaptorch-action@v1
+  with:
+    mode: run
+    api-key: ${{ secrets.ADAPTORCH_API_KEY }}
+    provider: openai
+    provider-model: gpt-4.1-mini
+    provider-api-key: ${{ secrets.MODEL_PROVIDER_API_KEY }}
+    prompt: Give a concise checklist for reviewing a Python release.
+    verification: report
+```
+
+Execution `SUCCEEDED` does **not** establish correctness or test verification. Use `verification: required` to fail unless the server reports `PASSED`.
+
+---
+
+## Security & Distribution Boundary
+
+- **Zero third-party dependencies:** 100% Python 3.11+ standard library checked in CI by `scripts/check_public_boundary.py`.
+- **No `shell=True`:** `test-command` is parsed via `shlex.split` and rejects shell chaining (`;`, `&&`, `||`, `|`, backticks, `$(...)`).
+- **Zero-Source guarantee:** Local audit mode makes zero outbound calls to AdaptOrch servers and uploads `0` source bytes. PR commenting only calls `https://api.github.com`.
+- **Honest scope:** A `PASS` receipt records observed command exit status and diff integrity signals (`correctness_claim=false`); human review remains required.
+
+## Plans & Companion Tools
+
+- **Free tier (no card):** 30 Zero-Source local CLI receipts/month (`adaptorch audit`) + unlimited open GitHub Action local audits — [adaptorch.com](https://adaptorch.com)
+- **Paid hosted plans (14-day trial):** Plus `$19`/mo (300 runs), Pro `$39`/mo (600 runs + PESCO LITE routing advice; Founding cohort `$19`/mo forever with code `FOUNDING20`), Team `$79`/mo (1,500 runs, 5 seats). No bundled free LLM; BYOK optional — [adaptorch.com/app/pricing](https://adaptorch.com/app/pricing)
+- **Companion repos:** [dmae97/Adaptorch-MCP](https://github.com/dmae97/Adaptorch-MCP) · [dmae97/adaptorch-claude-plugin](https://github.com/dmae97/adaptorch-claude-plugin)
