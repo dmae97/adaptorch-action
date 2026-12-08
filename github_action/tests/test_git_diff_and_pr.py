@@ -323,6 +323,67 @@ class GitDiffAndPRTest(unittest.TestCase):
                 errors,
             )
 
+    def test_zero_api_key_pr_diff_guard_summary_and_check_command(self) -> None:
+        self._git("checkout", "-b", "feat/no-key-clean")
+        (self.repo / "src" / "billing.py").write_text("PRICE = 29\n", encoding="utf-8")
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "test_billing.py").write_text(
+            "import unittest\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertEqual(29, 29)\n",
+            encoding="utf-8",
+        )
+        self._git("add", ".")
+        self._git("commit", "-m", "clean change with tests")
+
+        proc, out = self.run_action(
+            AO_API_KEY="",
+            AO_DIFF_BASE_REF="main",
+            AO_CHECK_COMMAND=f"{sys.executable} -m unittest discover -s tests -q",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out["status"], "SUCCEEDED")
+        self.assertEqual(out["pr-size"], "XS")
+        self.assertEqual(out["diff-files"], "2")
+        self.assertEqual(out["test-files"], "1")
+        self.assertEqual(out["secret-alerts"], "0")
+        self.assertEqual(out["check-exit-code"], "0")
+        self.assertEqual(out["pr-comment-action"], "created")
+        self.assertEqual(len(self.ao.submissions), 0)
+        self.assertEqual(len(self.gh.comments), 1)
+        self.assertIn("AdaptOrch PR Diff Guard", str(self.gh.comments[0]["body"]))
+
+    def test_zero_api_key_pr_diff_guard_blocks_leaked_secret_without_printing_value(self) -> None:
+        self._git("checkout", "-b", "feat/no-key-secret")
+        leaked = "sk-" + "proj-" + "secretvalue1234567890abcdef"
+        (self.repo / "src" / "billing.py").write_text(
+            f"PRICE = 19\nLEAK = '{leaked}'\n",
+            encoding="utf-8",
+        )
+        self._git("add", ".")
+        self._git("commit", "-m", "accidental leak")
+
+        proc, out = self.run_action(
+            AO_API_KEY="",
+            AO_DIFF_BASE_REF="main",
+            AO_FAIL_ON_SECRETS="true",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(out["status"], "FAILED")
+        self.assertEqual(out["secret-alerts"], "1")
+        self.assertIn("::error file=src/billing.py,line=2,", proc.stdout)
+        self.assertNotIn(leaked, proc.stdout + proc.stderr + self.summary.read_text())
+        self.assertEqual(len(self.ao.submissions), 0)
+
+    def test_zero_api_key_rejects_shell_injection_in_check_command(self) -> None:
+        proc, _ = self.run_action(
+            AO_API_KEY="",
+            AO_CHECK_COMMAND="pytest -q ; echo pwned",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("without shell operators", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
