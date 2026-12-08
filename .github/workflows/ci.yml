@@ -17,12 +17,14 @@ jobs:
         python-version: ['3.11', '3.12']
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Check public distribution boundary
+      - name: Check public distribution and anti-reversing boundary
         run: python3 scripts/check_public_boundary.py
-      - name: Run client integration tests
+      - name: Run action and git-diff integration tests
         run: python3 -m unittest discover -s github_action/tests -v
       - id: fixture
         name: Start loopback control-plane fixture
@@ -38,7 +40,7 @@ jobs:
           done
           exit 1
       - id: adaptorch
-        name: Run the composite action against the fixture
+        name: Run the composite action with prompt against the fixture
         uses: ./
         with:
           api-url: ${{ steps.fixture.outputs.api-url }}
@@ -48,6 +50,7 @@ jobs:
           provider-api-key: mock_provider_key
           prompt: Test the Action.
           verification: required
+          comment-on-pr: 'false'
       - name: Check action outputs
         shell: bash
         env:
@@ -57,4 +60,27 @@ jobs:
         run: |
           [[ "$RUN_ID" == "mock-run" ]]
           [[ "$RUN_STATUS" == "SUCCEEDED" ]]
+          [[ "$VERIFICATION" == "PASSED" ]]
+      - id: adaptorch_diff
+        name: Run the composite action with opt-in git diff against the fixture
+        uses: ./
+        with:
+          api-url: ${{ steps.fixture.outputs.api-url }}
+          api-key: ado_mock_key
+          provider: openai
+          provider-model: mock-model
+          provider-api-key: mock_provider_key
+          prompt: Test the Action.
+          include-git-diff: 'true'
+          verification: required
+          comment-on-pr: 'false'
+      - name: Check git diff outputs
+        shell: bash
+        env:
+          DIFF_SHA: ${{ steps.adaptorch_diff.outputs.diff-sha256 }}
+          DIFF_FILES: ${{ steps.adaptorch_diff.outputs.diff-files }}
+          VERIFICATION: ${{ steps.adaptorch_diff.outputs.verification-status }}
+        run: |
+          [[ "${#DIFF_SHA}" -eq 64 ]]
+          [[ "$DIFF_FILES" -ge 0 ]]
           [[ "$VERIFICATION" == "PASSED" ]]

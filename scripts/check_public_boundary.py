@@ -1,4 +1,4 @@
-"""Fail if the Action distribution grows beyond its explicitly reviewed files."""
+"""Fail if the public Action repository leaks proprietary logic, binaries, or secrets."""
 
 from __future__ import annotations
 
@@ -16,9 +16,12 @@ ALLOWED = {
     "LICENSE",
     "README.md",
     "action.yml",
+    "github_action/git_diff.py",
     "github_action/main.py",
+    "github_action/pr_comment.py",
     "github_action/tests/mock_server.py",
     "github_action/tests/test_action.py",
+    "github_action/tests/test_git_diff_and_pr.py",
     "scripts/check_public_boundary.py",
     *(CLIENT + name for name in (
         "__init__.py", "client.py", "config.py", "errors.py", "json_limits.py",
@@ -26,31 +29,53 @@ ALLOWED = {
         "report.py", "responses.py", "transport.py",
     )),
 }
+ALLOWED_INTERNAL_IMPORTS = {"adaptorch_client", "git_diff", "pr_comment"}
+FORBIDDEN_SUFFIXES = {".so", ".pyd", ".pyc", ".pyo", ".whl", ".wasm", ".rs", ".dll", ".dylib"}
+
 SECRET_PATTERNS = {
     "private key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
     "provider key": re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
     "github token": re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}\b"),
     "adaptorch key": re.compile(r"\bado_(?:live|prod)_[A-Za-z0-9_-]{20,}\b"),
+    "local absolute path": re.compile(r"(?:/home/[A-Za-z0-9_-]+|/mnt/[a-zA-Z]/Users/)"),
+}
+
+# Anti-reversing guard: reject proprietary Ring -1 / Ring 0 engine identifiers or
+# local verdict/tampering heuristics from ever shipping in the public Action repo.
+FORBIDDEN_IP_PATTERNS = {
+    "engine internal symbol": re.compile(
+        r"\b(?:pareto_raw_weight|cek_secret_margin|pesco_rsi|aeg_te|vault/|"
+        r"evaluate_execution_receipt|attestation_signer|DEFAULT_LOCAL_ATTESTATION_KEY)\b",
+        re.IGNORECASE,
+    ),
+    "local tampering heuristic": re.compile(
+        r"\b(?:TRIVIAL_ASSERTION_RE|SKIP_ADDED_RE|REAL_ASSERTION_RE|"
+        r"TEST_TAMPERING_TRIVIAL_ASSERTION|TEST_TAMPERING_SKIP_ADDED|"
+        r"TEST_TAMPERING_ASSERTION_DELETED|scan_unified_diff|local_audit)\b"
+    ),
 }
 
 
-def main() -> int:
+def inspect_tree(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     found: set[str] = set()
-    for directory, subdirectories, filenames in os.walk(ROOT, followlinks=False):
+    for directory, subdirectories, filenames in os.walk(root, followlinks=False):
         directory_path = Path(directory)
         for name in list(subdirectories):
             path = directory_path / name
             if path.is_symlink():
-                errors.append(f"symlink directory: {path.relative_to(ROOT)}")
+                errors.append(f"symlink directory: {path.relative_to(root)}")
                 subdirectories.remove(name)
             elif name in {".git", "__pycache__"}:
                 subdirectories.remove(name)
         for name in filenames:
             path = directory_path / name
-            relative = path.relative_to(ROOT).as_posix()
+            relative = path.relative_to(root).as_posix()
             if path.is_symlink():
                 errors.append(f"symlink file: {relative}")
+                continue
+            if path.suffix.lower() in FORBIDDEN_SUFFIXES:
+                errors.append(f"forbidden binary or compiled artifact: {relative}")
                 continue
             found.add(relative)
             if relative not in ALLOWED:
@@ -64,6 +89,10 @@ def main() -> int:
             for label, pattern in SECRET_PATTERNS.items():
                 if pattern.search(text):
                     errors.append(f"possible {label}: {relative}")
+            if relative != "scripts/check_public_boundary.py":
+                for label, pattern in FORBIDDEN_IP_PATTERNS.items():
+                    if pattern.search(text):
+                        errors.append(f"anti-reversing violation ({label}): {relative}")
             if path.suffix != ".py":
                 continue
             try:
@@ -78,16 +107,24 @@ def main() -> int:
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     names = [node.module]
                 for module in names:
-                    root = module.split(".", 1)[0]
-                    if root != "adaptorch_client" and root not in sys.stdlib_module_names:
+                    module_root = module.split(".", 1)[0]
+                    if (
+                        module_root not in ALLOWED_INTERNAL_IMPORTS
+                        and module_root not in sys.stdlib_module_names
+                    ):
                         errors.append(f"non-client or non-stdlib import: {relative}")
     missing = ALLOWED - found
     errors.extend(f"missing reviewed file: {path}" for path in sorted(missing))
+    return sorted(set(errors))
+
+
+def main() -> int:
+    errors = inspect_tree(ROOT)
     if errors:
-        for error in sorted(set(errors)):
+        for error in errors:
             print(error, file=sys.stderr)
         return 1
-    print(f"Public distribution boundary passed ({len(found)} reviewed files).")
+    print(f"Public distribution boundary passed ({len(ALLOWED)} reviewed files).")
     return 0
 
 

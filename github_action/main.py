@@ -1,4 +1,8 @@
-"""GitHub Action adapter for the public, remote-only AdaptOrch client."""
+"""GitHub Action adapter for the public, remote-only AdaptOrch client.
+
+Zero proprietary engine algorithms, tampering heuristics, or verdict formulas live here.
+All evaluation and verification execute on the private remote AdaptOrch service.
+"""
 
 from __future__ import annotations
 
@@ -13,18 +17,32 @@ from typing import NoReturn
 
 # Use the client checked out with the action's exact Git ref, without installing
 # a package or importing anything from the private engine.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/adaptorch-client/src"))
+ACTION_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(ACTION_DIR))
+sys.path.insert(0, str(ACTION_DIR.parent / "packages/adaptorch-client/src"))
 
-from adaptorch_client import (  # noqa: E402
+from adaptorch_client import (
     AdaptOrchAPIError,
     AdaptOrchClient,
     ClientConfig,
     PollPolicy,
     ProviderCredential,
 )
+from git_diff import (
+    DEFAULT_DIFF_MAX_BYTES,
+    MAX_DIFF_MAX_BYTES,
+    MIN_DIFF_MAX_BYTES,
+    collect_git_diff,
+    format_diff_context,
+    parse_pathspecs,
+)
+from pr_comment import format_report_markdown, post_or_update_pr_comment
 
 MAX_INPUT_BYTES = 1024 * 1024
 MAX_PROMPT_BYTES = 64 * 1024
+DEFAULT_DIFF_PROMPT = (
+    "Review this pull request git diff and report execution and verification evidence."
+)
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 RESULTS = {"OK", "DEGRADED", "FAILED"}
 EVALUATIONS = {
@@ -42,6 +60,17 @@ def fail(message: str) -> NoReturn:
     raise ActionError(message)
 
 
+def parse_bool(name: str, *, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    fail(f"{name} must be true or false.")
+
+
 def write_output(name: str, value: str) -> None:
     path = os.environ.get("GITHUB_OUTPUT")
     if not path:
@@ -55,19 +84,8 @@ def write_summary(values: dict[str, str]) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not path:
         return
-    labels = {
-        "run-id": "Run ID",
-        "status": "Execution",
-        "result-status": "Result",
-        "evaluation-status": "Evaluation",
-        "verification-status": "Verification",
-    }
     with open(path, "a", encoding="utf-8") as output:
-        output.write("### AdaptOrch\n\n")
-        for key, label in labels.items():
-            if key in values:
-                output.write(f"- **{label}:** `{values[key]}`\n")
-        output.write("\nExecution success is not a correctness verdict.\n")
+        output.write(format_report_markdown(values))
 
 
 def set_output(values: dict[str, str], name: str, value: str) -> None:
@@ -76,8 +94,8 @@ def set_output(values: dict[str, str], name: str, value: str) -> None:
 
 
 def number(name: str, default: str, lower: int, upper: int) -> int:
-    value = os.environ.get(name, "") or default
-    if not re.fullmatch(r"[0-9]{1,4}", value):
+    value = os.environ.get(name, "").strip() or default
+    if not re.fullmatch(r"[0-9]{1,7}", value):
         fail(f"{name} must be an integer between {lower} and {upper}.")
     parsed = int(value)
     if not lower <= parsed <= upper:
@@ -85,11 +103,20 @@ def number(name: str, default: str, lower: int, upper: int) -> int:
     return parsed
 
 
-def workspace_path(value: str, *, new_file: bool = False) -> Path:
-    workspace = os.environ.get("GITHUB_WORKSPACE")
-    if not workspace or not value or Path(value).is_absolute() or "\x00" in value:
-        fail("Input and report paths must be relative to GITHUB_WORKSPACE.")
+def workspace_root() -> Path:
+    workspace = os.environ.get("GITHUB_WORKSPACE", "")
+    if not workspace:
+        fail("GITHUB_WORKSPACE is required when running this action.")
     root = Path(workspace).resolve()
+    if not root.is_dir():
+        fail("GITHUB_WORKSPACE must point to an existing directory.")
+    return root
+
+
+def workspace_path(value: str, *, new_file: bool = False) -> Path:
+    if not value or Path(value).is_absolute() or "\x00" in value:
+        fail("Input and report paths must be relative to GITHUB_WORKSPACE.")
+    root = workspace_root()
     try:
         path = (root / value).resolve()
         path.relative_to(root)
@@ -117,7 +144,7 @@ def make_spec(prompt: str, spec_file: str, context_file: str) -> dict:
     if prompt.strip():
         if len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
             fail("The prompt exceeds 64 KiB.")
-        result = {
+        result: dict[str, object] = {
             "subtasks": [{"id": "github-action", "description": prompt}],
             "dependencies": [],
         }
@@ -139,6 +166,17 @@ def make_spec(prompt: str, spec_file: str, context_file: str) -> dict:
     ):
         fail("The run specification must contain 1 to 50 subtask objects.")
     return result
+
+
+def attach_git_diff(spec: dict, diff_context: str) -> None:
+    existing = spec.get("global_context")
+    if isinstance(existing, str) and existing.strip():
+        combined = f"{existing}\n\n{diff_context}"
+    else:
+        combined = diff_context
+    if len(combined.encode("utf-8")) > MAX_INPUT_BYTES:
+        fail("Combined context-file and git diff exceed 1 MiB.")
+    spec["global_context"] = combined
 
 
 def value_or_unknown(value: str | None, allowed: set[str]) -> str:
@@ -168,22 +206,75 @@ def execute(values: dict[str, str]) -> None:
     idempotency = os.environ.get("AO_IDEMPOTENCY_KEY", "")
     report_file = os.environ.get("AO_REPORT_FILE", "")
     verification = os.environ.get("AO_VERIFICATION", "") or "report"
+    include_git_diff = parse_bool("AO_INCLUDE_GIT_DIFF", default=False)
+    diff_base_ref = os.environ.get("AO_DIFF_BASE_REF", "")
+    diff_paths_raw = os.environ.get("AO_DIFF_PATHS", "")
+    diff_exclude_raw = os.environ.get("AO_DIFF_EXCLUDE", "")
+    comment_on_pr = parse_bool("AO_COMMENT_ON_PR", default=True)
+    github_token = os.environ.get("AO_GITHUB_TOKEN", "")
+    github_api_url = os.environ.get("AO_GITHUB_API_URL", "") or "https://api.github.com"
+
     if not token:
         fail("api-key is required. Store it in GitHub Actions secrets.")
-    if sum(bool(value) for value in (prompt.strip(), spec_file, resume)) != 1:
-        fail("Choose exactly one of prompt, run-spec-file, and resume-run-id.")
-    if resume and (idempotency or context_file or provider or model or provider_key):
+    if resume and (
+        idempotency
+        or context_file
+        or provider
+        or model
+        or provider_key
+        or include_git_diff
+        or diff_base_ref
+        or diff_paths_raw
+        or diff_exclude_raw
+    ):
         fail("resume-run-id cannot be combined with submission inputs or provider credentials.")
+    if include_git_diff:
+        if sum(bool(value) for value in (prompt.strip(), spec_file)) > 1:
+            fail("Choose at most one of prompt or run-spec-file when include-git-diff is true.")
+        effective_prompt = prompt if (prompt.strip() or spec_file) else DEFAULT_DIFF_PROMPT
+    else:
+        if sum(bool(value) for value in (prompt.strip(), spec_file, resume)) != 1:
+            fail("Choose exactly one of prompt, run-spec-file, and resume-run-id.")
+        effective_prompt = prompt
+
     if any((provider, model, provider_key)) and not all((provider, model, provider_key)):
         fail("provider, provider-model, and provider-api-key must be supplied together.")
     if verification not in {"off", "report", "required"}:
         fail("verification must be off, report, or required.")
     timeout = number("AO_WAIT_TIMEOUT", "180", 1, 3600)
     interval = number("AO_POLL_INTERVAL", "2", 1, 60)
+    diff_max_bytes = number(
+        "AO_DIFF_MAX_BYTES",
+        str(DEFAULT_DIFF_MAX_BYTES),
+        MIN_DIFF_MAX_BYTES,
+        MAX_DIFF_MAX_BYTES,
+    )
     # Validate report destination before a paid submission.
     target = workspace_path(report_file, new_file=True) if report_file else None
-    secrets = (token, provider_key)
-    spec = None if resume else make_spec(prompt, spec_file, context_file)
+    secrets = (token, provider_key, github_token)
+    spec = None if resume else make_spec(effective_prompt, spec_file, context_file)
+
+    if include_git_diff:
+        assert spec is not None
+        try:
+            include_paths = parse_pathspecs(diff_paths_raw, field_name="diff-paths")
+            exclude_patterns = parse_pathspecs(diff_exclude_raw, field_name="diff-exclude")
+            bundle = collect_git_diff(
+                workspace_root(),
+                base_ref=diff_base_ref,
+                include_paths=include_paths,
+                exclude_patterns=exclude_patterns,
+                max_bytes=diff_max_bytes,
+                runtime_secrets=secrets,
+            )
+        except ValueError as exc:
+            fail(str(exc))
+        attach_git_diff(spec, format_diff_context(bundle))
+        set_output(values, "diff-sha256", bundle.diff_sha256)
+        set_output(values, "diff-files", str(bundle.changed_files))
+        set_output(values, "diff-bytes", str(bundle.diff_bytes))
+        set_output(values, "diff-truncated", "true" if bundle.truncated else "false")
+
     if idempotency:
         try:
             if str(uuid.UUID(idempotency)) != idempotency.lower():
@@ -235,6 +326,15 @@ def execute(values: dict[str, str]) -> None:
             except AdaptOrchAPIError:
                 verdict = "UNAVAILABLE"
         set_output(values, "verification-status", verdict)
+        if comment_on_pr:
+            pr_action = post_or_update_pr_comment(
+                format_report_markdown(values),
+                github_token=github_token,
+                github_api_url=github_api_url,
+            )
+            set_output(values, "pr-comment-action", pr_action)
+        else:
+            set_output(values, "pr-comment-action", "disabled")
         if target is not None:
             report = client.get_run_report(run_id, format="json")
             try:
