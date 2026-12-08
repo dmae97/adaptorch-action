@@ -1,9 +1,9 @@
-name: AdaptOrch Run and Evidence
-description: Run an AdaptOrch task in GitHub Actions and inspect its execution and verification status.
+name: AdaptOrch Run, Git Diff & PR Evidence
+description: Run AdaptOrch remote verification on PR git diffs, inspect server evidence, and post one sticky PR report.
 author: ClassicMate
 branding:
-  icon: layers
-  color: blue
+  icon: shield
+  color: red
 inputs:
   api-key:
     description: AdaptOrch API key; pass a GitHub Actions secret.
@@ -18,7 +18,7 @@ inputs:
     description: BYOK provider key; pass a GitHub Actions secret.
     required: false
   prompt:
-    description: Task prompt; choose exactly one of prompt, run-spec-file, or resume-run-id.
+    description: Task prompt; optional when include-git-diff is true, otherwise choose one of prompt, run-spec-file, or resume-run-id.
     required: false
   run-spec-file:
     description: Workspace-relative path to a JSON run specification.
@@ -26,6 +26,23 @@ inputs:
   context-file:
     description: Optional workspace-relative UTF-8 context file to send with prompt.
     required: false
+  include-git-diff:
+    description: Opt-in collection of sanitized PR or commit git diff attached to global_context for remote evaluation.
+    required: false
+    default: 'false'
+  diff-base-ref:
+    description: Optional git base ref for git diff (defaults to origin/${GITHUB_BASE_REF} on pull_request, event base SHA, or HEAD~1).
+    required: false
+  diff-paths:
+    description: Optional comma- or newline-separated workspace-relative pathspecs to include in git diff.
+    required: false
+  diff-exclude:
+    description: Optional comma- or newline-separated glob patterns to exclude in addition to built-in sensitive files and lockfiles.
+    required: false
+  diff-max-bytes:
+    description: Maximum UTF-8 bytes of sanitized git diff to attach (1024 to 524288; default 12288 for hosted 16 KiB JSON limit).
+    required: false
+    default: '12288'
   resume-run-id:
     description: Observe an existing run instead of submitting a new one.
     required: false
@@ -45,12 +62,20 @@ inputs:
     required: false
     default: '2'
   verification:
-    description: off, report, or required. Required fails unless verification is PASSED.
+    description: off, report, or required. Required fails unless server verification is PASSED.
     required: false
     default: report
   report-file:
     description: Optional new workspace-relative path to save the terminal run JSON report.
     required: false
+  comment-on-pr:
+    description: Post or update one sticky PR comment with server-reported status on pull_request events.
+    required: false
+    default: 'true'
+  github-token:
+    description: GitHub token used only to post or update the sticky PR comment (requires pull-requests write permission).
+    required: false
+    default: ${{ github.token }}
 outputs:
   run-id:
     description: ID of the submitted or resumed run.
@@ -65,7 +90,7 @@ outputs:
     description: Server-reported evaluation status, when available.
     value: ${{ steps.run.outputs.evaluation-status }}
   verification-status:
-    description: Evidence verification status, NOT_REQUESTED, NOT_REPORTED, or UNAVAILABLE.
+    description: Server-reported verification status, NOT_REQUESTED, NOT_REPORTED, or UNAVAILABLE.
     value: ${{ steps.run.outputs.verification-status }}
   idempotency-key:
     description: Submission UUID; retain this for recovery after an uncertain response.
@@ -73,6 +98,21 @@ outputs:
   report-sha256:
     description: SHA-256 of the downloaded report file, if requested.
     value: ${{ steps.run.outputs.report-sha256 }}
+  diff-sha256:
+    description: SHA-256 of the sanitized git diff attached when include-git-diff is true.
+    value: ${{ steps.run.outputs.diff-sha256 }}
+  diff-files:
+    description: Number of changed files included in the attached git diff.
+    value: ${{ steps.run.outputs.diff-files }}
+  diff-bytes:
+    description: UTF-8 byte size of the attached git diff.
+    value: ${{ steps.run.outputs.diff-bytes }}
+  diff-truncated:
+    description: Whether the attached git diff was truncated to diff-max-bytes.
+    value: ${{ steps.run.outputs.diff-truncated }}
+  pr-comment-action:
+    description: Sticky PR comment outcome (created, updated, skipped, or disabled).
+    value: ${{ steps.run.outputs.pr-comment-action }}
 runs:
   using: composite
   steps:
@@ -87,6 +127,11 @@ runs:
         AO_PROMPT: ${{ inputs.prompt }}
         AO_SPEC_FILE: ${{ inputs.run-spec-file }}
         AO_CONTEXT_FILE: ${{ inputs.context-file }}
+        AO_INCLUDE_GIT_DIFF: ${{ inputs.include-git-diff }}
+        AO_DIFF_BASE_REF: ${{ inputs.diff-base-ref }}
+        AO_DIFF_PATHS: ${{ inputs.diff-paths }}
+        AO_DIFF_EXCLUDE: ${{ inputs.diff-exclude }}
+        AO_DIFF_MAX_BYTES: ${{ inputs.diff-max-bytes }}
         AO_RESUME_RUN_ID: ${{ inputs.resume-run-id }}
         AO_IDEMPOTENCY_KEY: ${{ inputs.idempotency-key }}
         AO_API_URL: ${{ inputs.api-url }}
@@ -94,4 +139,6 @@ runs:
         AO_POLL_INTERVAL: ${{ inputs.poll-interval-seconds }}
         AO_VERIFICATION: ${{ inputs.verification }}
         AO_REPORT_FILE: ${{ inputs.report-file }}
+        AO_COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
+        AO_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: python3 -I "$ADAPTORCH_ACTION_PATH/github_action/main.py"

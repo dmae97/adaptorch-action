@@ -1,0 +1,328 @@
+"""End-to-end tests for opt-in git diff, secret redaction, sticky PR comments, and IP boundary."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+ACTION = ROOT / "github_action" / "main.py"
+
+
+def _load_boundary_module():
+    spec = importlib.util.spec_from_file_location(
+        "boundary_checker",
+        ROOT / "scripts" / "check_public_boundary.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class MockAdaptOrchAPI(ThreadingHTTPServer):
+    def __init__(self) -> None:
+        self.submissions: list[dict[str, object]] = []
+        super().__init__(("127.0.0.1", 0), _AOHandler)
+
+
+class _AOHandler(BaseHTTPRequestHandler):
+    server: MockAdaptOrchAPI
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        self.server.submissions.append(body)
+        self._send(201, {"run_id": "run-diff-1", "status": "QUEUED"})
+
+    def do_GET(self) -> None:
+        if self.path == "/v1/runs/run-diff-1":
+            self._send(
+                200,
+                {
+                    "run_id": "run-diff-1",
+                    "status": "SUCCEEDED",
+                    "result_status": "OK",
+                    "evaluation_status": "COMPLETED",
+                },
+            )
+            return
+        if self.path == "/v1/runs/run-diff-1/evidence":
+            self._send(200, {"run_id": "run-diff-1", "checks": [], "verification_status": "PASSED"})
+            return
+        self._send(404, {})
+
+    def _send(self, code: int, payload: object) -> None:
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+
+class MockGitHubAPI(ThreadingHTTPServer):
+    def __init__(self) -> None:
+        self.comments: list[dict[str, object]] = []
+        self.requests: list[tuple[str, str]] = []
+        super().__init__(("127.0.0.1", 0), _GHHandler)
+
+
+class _GHHandler(BaseHTTPRequestHandler):
+    server: MockGitHubAPI
+
+    def do_GET(self) -> None:
+        self.server.requests.append(("GET", self.path))
+        self._send(200, self.server.comments)
+
+    def do_POST(self) -> None:
+        self.server.requests.append(("POST", self.path))
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        comment = {"id": 501 + len(self.server.comments), "body": body["body"]}
+        self.server.comments.append(comment)
+        self._send(201, comment)
+
+    def do_PATCH(self) -> None:
+        self.server.requests.append(("PATCH", self.path))
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        cid = int(self.path.rsplit("/", 1)[-1])
+        for item in self.server.comments:
+            if item["id"] == cid:
+                item["body"] = body["body"]
+                self._send(200, item)
+                return
+        self._send(404, {})
+
+    def _send(self, code: int, payload: object) -> None:
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+
+def parse_outputs(path: Path) -> dict[str, str]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    result: dict[str, str] = {}
+    while lines:
+        key, delimiter = lines.pop(0).split("<<", 1)
+        vals: list[str] = []
+        while lines[0] != delimiter:
+            vals.append(lines.pop(0))
+        lines.pop(0)
+        result[key] = "\n".join(vals)
+    return result
+
+
+def init_git_repo(root: Path) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test User")
+    (root / "src").mkdir()
+    (root / "src" / "billing.py").write_text("PRICE = 19\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "initial commit")
+
+
+class GitDiffAndPRTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        init_git_repo(self.repo)
+        self.output = self.root / "outputs"
+        self.output.touch()
+        self.summary = self.root / "summary"
+        self.event = self.root / "event.json"
+        self.event.write_text(json.dumps({"pull_request": {"number": 77}}), encoding="utf-8")
+        self.ao = MockAdaptOrchAPI()
+        self.gh = MockGitHubAPI()
+        threading.Thread(target=self.ao.serve_forever, daemon=True).start()
+        threading.Thread(target=self.gh.serve_forever, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.ao.shutdown()
+        self.ao.server_close()
+        self.gh.shutdown()
+        self.gh.server_close()
+        self.temp.cleanup()
+
+    def _git(self, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+    def run_action(
+        self, **overrides: str
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+        self.output.write_text("", encoding="utf-8")
+        self.summary.write_text("", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AO_")}
+        env.update({
+            "GITHUB_WORKSPACE": str(self.repo),
+            "GITHUB_OUTPUT": str(self.output),
+            "GITHUB_STEP_SUMMARY": str(self.summary),
+            "GITHUB_REPOSITORY": "dmae97/demo-repo",
+            "GITHUB_EVENT_PATH": str(self.event),
+            "AO_API_URL": f"http://127.0.0.1:{self.ao.server_port}",
+            "AO_API_KEY": "ado_test_" + "1234567890abcdef",
+            "AO_GITHUB_API_URL": f"http://127.0.0.1:{self.gh.server_port}",
+            "AO_GITHUB_TOKEN": "ghs_test_token_value",
+            "AO_POLL_INTERVAL": "1",
+        })
+        env.update(overrides)
+        proc = subprocess.run(
+            [sys.executable, "-I", str(ACTION)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        return proc, parse_outputs(self.output)
+
+    def test_git_diff_redacts_secrets_excludes_sensitive_files_and_updates_sticky_comment(
+        self,
+    ) -> None:
+        self._git("checkout", "-b", "feat/pr-diff")
+        fake_provider_secret = "sk-" + "proj-" + "abcdef1234567890abcdef1234"
+        fake_pem = (
+            "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+            "MIIBOgIBAAJBALeakTestMaterial\n"
+            "-----END " + "RSA PRIVATE KEY-----"
+        )
+        (self.repo / "src" / "billing.py").write_text(
+            f"PRICE = 39\nKEY = '{fake_provider_secret}'\nPEM = '''{fake_pem}'''\n",
+            encoding="utf-8",
+        )
+        (self.repo / ".env").write_text("DATABASE_URL=postgres://secret\n", encoding="utf-8")
+        (self.repo / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "update pricing")
+
+        proc1, out1 = self.run_action(
+            AO_INCLUDE_GIT_DIFF="true",
+            AO_DIFF_BASE_REF="main",
+            AO_VERIFICATION="required",
+        )
+        self.assertEqual(proc1.returncode, 0, proc1.stderr)
+        self.assertEqual(out1["run-id"], "run-diff-1")
+        self.assertEqual(out1["status"], "SUCCEEDED")
+        self.assertEqual(out1["verification-status"], "PASSED")
+        self.assertEqual(out1["diff-files"], "1")
+        self.assertEqual(out1["diff-truncated"], "false")
+        self.assertEqual(len(out1["diff-sha256"]), 64)
+        self.assertEqual(out1["pr-comment-action"], "created")
+        self.assertEqual(len(self.gh.comments), 1)
+
+        submitted = self.ao.submissions[0]
+        context = str(submitted["global_context"])
+        self.assertIn("src/billing.py", context)
+        self.assertIn("+PRICE = 39", context)
+        self.assertIn("[REDACTED]", context)
+        self.assertNotIn(fake_provider_secret, context)
+        self.assertNotIn("MIIBOgIBAAJBALeakTestMaterial", context)
+        self.assertNotIn("DATABASE_URL", context)
+        self.assertNotIn("lockfileVersion", context)
+
+        # Second run updates the same sticky comment without duplicating PR noise.
+        proc2, out2 = self.run_action(
+            AO_INCLUDE_GIT_DIFF="true",
+            AO_DIFF_BASE_REF="main",
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertEqual(out2["pr-comment-action"], "updated")
+        self.assertEqual(len(self.gh.comments), 1)
+
+    def test_git_diff_truncation_and_path_filtering(self) -> None:
+        self._git("checkout", "-b", "feat/large-diff")
+        (self.repo / "src" / "billing.py").write_text(
+            "".join(f"LINE_{idx} = 'payload_value_{idx}'\n" for idx in range(120)),
+            encoding="utf-8",
+        )
+        (self.repo / "docs_note.txt").write_text("ignored by diff-paths\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "large change")
+
+        proc, out = self.run_action(
+            AO_INCLUDE_GIT_DIFF="true",
+            AO_DIFF_BASE_REF="main",
+            AO_DIFF_PATHS="src/",
+            AO_DIFF_MAX_BYTES="1024",
+            AO_COMMENT_ON_PR="false",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out["diff-files"], "1")
+        self.assertEqual(out["diff-truncated"], "true")
+        self.assertEqual(out["pr-comment-action"], "disabled")
+        self.assertLessEqual(int(out["diff-bytes"]), 1024)
+        context = str(self.ao.submissions[-1]["global_context"])
+        self.assertNotIn("docs_note.txt", context)
+        self.assertIn("[diff truncated at 1024 bytes]", context)
+
+    def test_unsafe_git_inputs_and_resume_combination_fail_closed(self) -> None:
+        proc1, _ = self.run_action(
+            AO_INCLUDE_GIT_DIFF="true",
+            AO_DIFF_BASE_REF="--output=/tmp/pwn",
+        )
+        self.assertNotEqual(proc1.returncode, 0)
+        self.assertIn("diff-base-ref", proc1.stderr)
+
+        proc2, _ = self.run_action(
+            AO_INCLUDE_GIT_DIFF="true",
+            AO_DIFF_PATHS="../outside",
+        )
+        self.assertNotEqual(proc2.returncode, 0)
+        self.assertIn("diff-paths", proc2.stderr)
+
+        proc3, _ = self.run_action(
+            AO_INCLUDE_GIT_DIFF="true",
+            AO_RESUME_RUN_ID="run-123",
+        )
+        self.assertNotEqual(proc3.returncode, 0)
+        self.assertIn("resume-run-id", proc3.stderr)
+        self.assertEqual(len(self.ao.submissions), 0)
+
+    def test_anti_reversing_boundary_blocks_ip_leaks_and_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            (fake_root / "github_action").mkdir()
+            leaked_symbol = "pareto_" + "raw_weight"
+            (fake_root / "github_action" / "main.py").write_text(
+                f"SECRET_FORMULA = '{leaked_symbol}'\n",
+                encoding="utf-8",
+            )
+            (fake_root / "core.so").write_bytes(b"\x7fELF")
+            boundary = _load_boundary_module()
+            errors = boundary.inspect_tree(fake_root)
+            self.assertTrue(
+                any("anti-reversing violation" in item for item in errors),
+                errors,
+            )
+            self.assertTrue(
+                any("forbidden binary or compiled artifact" in item for item in errors),
+                errors,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
