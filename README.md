@@ -107,6 +107,8 @@ Need deep AI-agent test-tampering checks (`assert True`, `it.skip`, deleted asse
 ## Links
 
 - Live Demo PR: [dmae97/Adaptorch-MCP#32](https://github.com/dmae97/Adaptorch-MCP/pull/32)
-- Website & Free Tier (30 receipts/mo): [adaptorch.com](https://adaptorch.com)
+- Website & Free Tier (30 receipts/mo): [adaptorch.com](https://adaptorch.com) · [Pricing](https://adaptorch.com/app/pricing)
 - Docs & MCP Setup: [adaptorch.com/mcp-docs](https://adaptorch.com/mcp-docs)
+- Guides & Verification: [Verify AI-Generated Code](https://adaptorch.com/verify-ai-generated-code/) · [AI Code Review Before Merge](https://adaptorch.com/ai-code-review-before-merge/) · [Agent Run Record](https://adaptorch.com/agent-run-record/) · [Interactive Demo](https://adaptorch.com/demo/)
+- Tool Comparisons: [AI PR Review Tools](https://adaptorch.com/compare/ai-pr-review-tools/) · [vs Claude Code Review](https://adaptorch.com/compare/adaptorch-vs-claude-code-review/) · [vs CodeRabbit](https://adaptorch.com/compare/adaptorch-vs-coderabbit/) · [vs Copilot](https://adaptorch.com/compare/adaptorch-vs-copilot-code-review/)
 - Security, Privacy & Support: [Security](https://adaptorch.com/security) · [Privacy](https://adaptorch.com/privacy) · [Support](https://adaptorch.com/support)
