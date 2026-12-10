@@ -352,7 +352,13 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertEqual(out["pr-comment-action"], "created")
         self.assertEqual(len(self.ao.submissions), 0)
         self.assertEqual(len(self.gh.comments), 1)
-        self.assertIn("AdaptOrch PR Diff Guard", str(self.gh.comments[0]["body"]))
+        self.assertIn("AdaptOrch PESCO-LITE", str(self.gh.comments[0]["body"]))
+        self.assertIn("PR Diff Guard", str(self.gh.comments[0]["body"]))
+        self.assertEqual(out["pesco-mode"], "local-lite")
+        self.assertEqual(out["pesco-topology"], "SINGLE_PASS")
+        self.assertEqual(out["pesco-risk"], "LOW")
+        self.assertIn("secret-hygiene=PASS", out["pesco-checks"])
+        self.assertIn("local-check-command=PASS", out["pesco-checks"])
 
     def test_zero_api_key_pr_diff_guard_blocks_leaked_secret_without_printing_value(self) -> None:
         self._git("checkout", "-b", "feat/no-key-secret")
@@ -400,6 +406,52 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertIn("utm_campaign=zero-test-edit", body)
         self.assertIn("assert True", body)
         self.assertIn("30 free local receipts/mo", body)
+        self.assertEqual(out["pesco-topology"], "SEQUENTIAL_CHECKLIST")
+        self.assertEqual(out["pesco-risk"], "MEDIUM")
+        self.assertIn("test-coverage-touch=WARN", out["pesco-checks"])
+
+    def test_pesco_lite_parallel_module_split_and_max_pr_size_gate(self) -> None:
+        self._git("checkout", "-b", "feat/multi-module-pesco")
+        for mod in ("auth", "billing", "payments"):
+            mod_dir = self.repo / "src" / mod
+            mod_dir.mkdir(parents=True, exist_ok=True)
+            (mod_dir / "service.py").write_text(f"MOD = '{mod}'\n", encoding="utf-8")
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests" / "test_mods.py").write_text("assert 1 == 1\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "touch 3 modules with tests")
+
+        proc, out = self.run_action(
+            AO_API_KEY="",
+            AO_DIFF_BASE_REF="main",
+            AO_COMMENT_ON_PR="false",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out["pesco-mode"], "local-lite")
+        self.assertEqual(out["pesco-topology"], "PARALLEL_MODULE_SPLIT")
+        self.assertEqual(out["pesco-risk"], "MEDIUM")
+        self.assertIn("module-blast-radius=WARN", out["pesco-checks"])
+
+        # Oversized diff (>300 lines -> L) blocked when max-pr-size=L.
+        (self.repo / "src" / "billing" / "big.py").write_text(
+            "".join(f"X_{i} = {i}\n" for i in range(320)),
+            encoding="utf-8",
+        )
+        self._git("add", ".")
+        self._git("commit", "-m", "large diff")
+
+        proc_big, out_big = self.run_action(
+            AO_API_KEY="",
+            AO_DIFF_BASE_REF="main",
+            AO_MAX_PR_SIZE="L",
+            AO_COMMENT_ON_PR="false",
+        )
+        self.assertNotEqual(proc_big.returncode, 0)
+        self.assertEqual(out_big["status"], "FAILED")
+        self.assertEqual(out_big["pr-size"], "L")
+        self.assertEqual(out_big["pesco-topology"], "ESCALATE_GUARD")
+        self.assertEqual(out_big["pesco-risk"], "BLOCKED")
+        self.assertIn("diff-scope=FAIL", out_big["pesco-checks"])
 
 
 if __name__ == "__main__":

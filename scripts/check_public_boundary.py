@@ -16,8 +16,11 @@ ALLOWED = {
     "LICENSE",
     "README.md",
     "action.yml",
+    "assets/adaptorch-logo.svg",
+    "assets/adaptorch-pesco-lite-hero.svg",
     "github_action/git_diff.py",
     "github_action/main.py",
+    "github_action/pesco_lite.py",
     "github_action/pr_comment.py",
     "github_action/tests/mock_server.py",
     "github_action/tests/test_action.py",
@@ -29,7 +32,7 @@ ALLOWED = {
         "report.py", "responses.py", "transport.py",
     )),
 }
-ALLOWED_INTERNAL_IMPORTS = {"adaptorch_client", "git_diff", "pr_comment"}
+ALLOWED_INTERNAL_IMPORTS = {"adaptorch_client", "git_diff", "pesco_lite", "pr_comment"}
 FORBIDDEN_SUFFIXES = {".so", ".pyd", ".pyc", ".pyo", ".whl", ".wasm", ".rs", ".dll", ".dylib"}
 
 SECRET_PATTERNS = {

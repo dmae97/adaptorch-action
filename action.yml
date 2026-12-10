@@ -1,5 +1,5 @@
-name: AdaptOrch PR Diff Guard & Evidence
-description: 'Guard Claude Code, Cursor & Copilot PRs; catch oversized diffs, 0-test edits & leaked secrets in 3 lines (no API key).'
+name: AdaptOrch PESCO-LITE PR Guard
+description: 'Zero-API-key PESCO-LITE PR guard for Claude Code, Cursor & Copilot: topology advice, 0-test & secret alerts in 3 lines.'
 author: ClassicMate
 branding:
   icon: shield
@@ -15,6 +15,10 @@ inputs:
     description: Fail the workflow when potential secrets or sensitive files (.env, *.pem, *.key) appear in the PR diff.
     required: false
     default: 'true'
+  max-pr-size:
+    description: Optional local PESCO-LITE PR size gate (off, L, or XL). Fails if PR size meets or exceeds the cap.
+    required: false
+    default: 'off'
   include-git-diff:
     description: When api-key is set, opt-in sanitized git diff collection attached to global_context for remote evaluation.
     required: false
@@ -88,8 +92,23 @@ outputs:
     description: ID of the submitted or resumed remote run (when api-key is set).
     value: ${{ steps.run.outputs.run-id }}
   status:
-    description: Action status (SUCCEEDED or FAILED in free PR Guard mode; server status in remote mode).
+    description: Action status (SUCCEEDED or FAILED in keyless PESCO-LITE mode; server status in remote mode).
     value: ${{ steps.run.outputs.status }}
+  pesco-mode:
+    description: Local PESCO-LITE execution mode (local-lite when running without api-key).
+    value: ${{ steps.run.outputs.pesco-mode }}
+  pesco-topology:
+    description: Recommended local PESCO-LITE review topology (SINGLE_PASS, SEQUENTIAL_CHECKLIST, PARALLEL_MODULE_SPLIT, ESCALATE_GUARD).
+    value: ${{ steps.run.outputs.pesco-topology }}
+  pesco-risk:
+    description: Local PESCO-LITE structural risk tier (LOW, MEDIUM, HIGH, or BLOCKED).
+    value: ${{ steps.run.outputs.pesco-risk }}
+  pesco-reason:
+    description: Deterministic one-line structural rationale for the selected PESCO-LITE topology.
+    value: ${{ steps.run.outputs.pesco-reason }}
+  pesco-checks:
+    description: Compact summary of ordered local PESCO-LITE structural guard checks.
+    value: ${{ steps.run.outputs.pesco-checks }}
   result-status:
     description: Server-reported result status, when available (remote mode).
     value: ${{ steps.run.outputs.result-status }}
@@ -148,6 +167,7 @@ runs:
         AO_API_KEY: ${{ inputs.api-key }}
         AO_CHECK_COMMAND: ${{ inputs.check-command }}
         AO_FAIL_ON_SECRETS: ${{ inputs.fail-on-secrets }}
+        AO_MAX_PR_SIZE: ${{ inputs.max-pr-size }}
         AO_PROVIDER: ${{ inputs.provider }}
         AO_PROVIDER_MODEL: ${{ inputs.provider-model }}
         AO_PROVIDER_KEY: ${{ inputs.provider-api-key }}

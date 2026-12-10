@@ -38,6 +38,7 @@ from git_diff import (
     parse_pathspecs,
     run_check_command,
 )
+from pesco_lite import evaluate_pesco_lite
 from pr_comment import (
     escape_annotation_prop,
     format_pr_guard_markdown,
@@ -198,7 +199,7 @@ def valid_run_id(value: str, secrets: tuple[str, ...]) -> str:
 
 
 def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
-    """Zero-API-Key PR Diff Size Summary, Secret-Leak Guard & Sticky PR Comment."""
+    """Zero-API-Key Local PESCO-LITE Advisor, PR Diff Guard & Sticky PR Comment."""
     diff_base_ref = os.environ.get("AO_DIFF_BASE_REF", "")
     diff_paths_raw = os.environ.get("AO_DIFF_PATHS", "")
     diff_exclude_raw = os.environ.get("AO_DIFF_EXCLUDE", "")
@@ -210,6 +211,7 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
     )
     check_command = os.environ.get("AO_CHECK_COMMAND", "").strip()
     fail_on_secrets = parse_bool("AO_FAIL_ON_SECRETS", default=True)
+    max_pr_size = os.environ.get("AO_MAX_PR_SIZE", "off").strip() or "off"
     comment_on_pr = parse_bool("AO_COMMENT_ON_PR", default=True)
     github_token = os.environ.get("AO_GITHUB_TOKEN", "")
     github_api_url = os.environ.get("AO_GITHUB_API_URL", "") or "https://api.github.com"
@@ -235,11 +237,27 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
         except ValueError as exc:
             fail(str(exc))
 
+    try:
+        advice = evaluate_pesco_lite(
+            bundle,
+            check_outcome=check_outcome,
+            fail_on_secrets=fail_on_secrets,
+            max_pr_size=max_pr_size,
+        )
+    except ValueError as exc:
+        fail(str(exc))
+
     secret_blocked = fail_on_secrets and len(bundle.secret_alerts) > 0
     check_failed = check_outcome is not None and check_outcome.exit_code != 0
-    blocked = secret_blocked or check_failed
+    size_blocked = advice.size_exceeded
+    blocked = secret_blocked or check_failed or size_blocked
 
     set_output(values, "status", "FAILED" if blocked else "SUCCEEDED")
+    set_output(values, "pesco-mode", advice.mode)
+    set_output(values, "pesco-topology", advice.topology)
+    set_output(values, "pesco-risk", advice.risk)
+    set_output(values, "pesco-reason", advice.reason)
+    set_output(values, "pesco-checks", advice.checks_summary())
     set_output(values, "diff-sha256", bundle.diff_sha256)
     set_output(values, "diff-files", str(bundle.changed_files))
     set_output(values, "diff-bytes", str(bundle.diff_bytes))
@@ -266,6 +284,7 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
         bundle,
         check_outcome=check_outcome,
         blocked=blocked,
+        pesco_advice=advice,
     )
     summary_holder.append(markdown)
 
@@ -280,8 +299,9 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
         set_output(values, "pr-comment-action", "disabled")
 
     print(
-        f"AdaptOrch PR Diff Guard: size={bundle.size_label}, "
-        f"files={bundle.changed_files} (+{bundle.additions}/-{bundle.deletions}), "
+        f"AdaptOrch PESCO-LITE: topology={advice.topology}, risk={advice.risk}, "
+        f"size={bundle.size_label}, files={bundle.changed_files} "
+        f"(+{bundle.additions}/-{bundle.deletions}), "
         f"test_files={bundle.test_files}, secret_alerts={len(bundle.secret_alerts)}",
         flush=True,
     )
@@ -293,6 +313,11 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
         )
     if check_failed and check_outcome is not None:
         fail(f"check-command exited with code {check_outcome.exit_code}.")
+    if size_blocked:
+        fail(
+            f"PR size {bundle.size_label} meets or exceeds max-pr-size={max_pr_size.upper()}; "
+            "split the PR or adjust max-pr-size."
+        )
 
 
 def execute(values: dict[str, str], summary_holder: list[str]) -> None:

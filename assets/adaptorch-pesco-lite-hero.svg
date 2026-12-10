@@ -1,0 +1,71 @@
+<svg viewBox="0 0 1200 340" width="1200" height="340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AdaptOrch PESCO-LITE — Zero-API-Key GitHub Action for AI Coding Agent PRs">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5F0E4"/>
+      <stop offset="100%" stop-color="#E7DEC9"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#141414" stroke-width="0.5" opacity="0.06"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="340" rx="18" fill="url(#bg)"/>
+  <rect width="1200" height="340" rx="18" fill="url(#grid)"/>
+  <rect x="1" y="1" width="1198" height="338" rx="17" fill="none" stroke="#141414" stroke-opacity="0.14" stroke-width="1.5"/>
+
+  <!-- Official adaptorch.com orbital emblem -->
+  <g transform="translate(64, 72) scale(4.8)">
+    <circle cx="20" cy="20" r="17" fill="none" stroke="#141414" stroke-width="0.9" opacity="0.45"/>
+    <circle cx="20" cy="20" r="12.5" fill="none" stroke="#141414" stroke-width="0.6" stroke-dasharray="1.3,2.4" opacity="0.55"/>
+    <g fill="#141414">
+      <circle cx="20" cy="7.5" r="1.7"/>
+      <circle cx="30.83" cy="13.75" r="1.7"/>
+      <circle cx="30.83" cy="26.25" r="1.7"/>
+      <circle cx="20" cy="32.5" r="1.7"/>
+      <circle cx="9.17" cy="26.25" r="1.7"/>
+      <circle cx="9.17" cy="13.75" r="1.7"/>
+    </g>
+    <circle cx="20" cy="20" r="4.2" fill="#141414"/>
+    <line x1="20" y1="15.8" x2="20" y2="9.2" stroke="#B8261F" stroke-width="1.5" stroke-linecap="round"/>
+    <circle cx="20" cy="7.5" r="1.4" fill="#B8261F"/>
+  </g>
+
+  <!-- Pill badge -->
+  <g transform="translate(296, 62)">
+    <rect width="276" height="30" rx="15" fill="#141414"/>
+    <circle cx="18" cy="15" r="4.5" fill="#00D26A"/>
+    <text x="32" y="20" fill="#F5F0E4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" letter-spacing="0.6">ZERO API KEY · 100% LOCAL RUNNER</text>
+  </g>
+
+  <!-- Wordmark & headline -->
+  <text x="296" y="142" fill="#141414" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1">AdaptOrch <tspan fill="#B8261F">PESCO-LITE</tspan></text>
+  <text x="296" y="180" fill="#2F2D28" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="500">Keyless GitHub Action for Claude Code, Cursor, Copilot &amp; Codex PRs</text>
+
+  <!-- Pipeline cards -->
+  <g transform="translate(296, 214)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <rect x="0" y="0" width="186" height="68" rx="10" fill="#FFFFFF" fill-opacity="0.88" stroke="#141414" stroke-opacity="0.16"/>
+    <text x="16" y="26" fill="#B8261F" font-size="11" font-weight="700" letter-spacing="0.8">1. STRUCTURAL DIFF</text>
+    <text x="16" y="49" fill="#141414" font-size="15" font-weight="700">XS–XL · Blast Radius</text>
+
+    <path d="M 196 34 L 216 34" stroke="#141414" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M 211 29 L 217 34 L 211 39" fill="none" stroke="#141414" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="226" y="0" width="214" height="68" rx="10" fill="#FFFFFF" fill-opacity="0.88" stroke="#141414" stroke-opacity="0.16"/>
+    <text x="242" y="26" fill="#0F766E" font-size="11" font-weight="700" letter-spacing="0.8">2. PESCO-LITE ROUTER</text>
+    <text x="242" y="49" fill="#141414" font-size="15" font-weight="700">Topology &amp; Risk Advice</text>
+
+    <path d="M 450 34 L 470 34" stroke="#141414" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M 465 29 L 471 34 L 465 39" fill="none" stroke="#141414" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="480" y="0" width="174" height="68" rx="10" fill="#FFFFFF" fill-opacity="0.88" stroke="#141414" stroke-opacity="0.16"/>
+    <text x="496" y="26" fill="#B8261F" font-size="11" font-weight="700" letter-spacing="0.8">3. HYGIENE GUARD</text>
+    <text x="496" y="49" fill="#141414" font-size="15" font-weight="700">0-Test &amp; Secret Gate</text>
+
+    <path d="M 664 34 L 684 34" stroke="#141414" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M 679 29 L 685 34 L 679 39" fill="none" stroke="#141414" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="694" y="0" width="154" height="68" rx="10" fill="#141414"/>
+    <text x="710" y="26" fill="#EDE6D6" font-size="11" font-weight="700" letter-spacing="0.8" opacity="0.8">4. PR RECEIPT</text>
+    <text x="710" y="49" fill="#FFFFFF" font-size="15" font-weight="700">1 Sticky Comment</text>
+  </g>
+</svg>

@@ -27,20 +27,26 @@ jobs:
       - name: Run action and git-diff integration tests
         run: python3 -m unittest discover -s github_action/tests -v
       - id: pr_guard
-        name: Run free PR Diff Guard mode (no API key)
+        name: Run keyless local PESCO-LITE PR Guard mode (no API key)
         uses: ./
         with:
           comment-on-pr: 'false'
-      - name: Check free PR Diff Guard outputs
+      - name: Check keyless PESCO-LITE outputs
         shell: bash
         env:
           PR_STATUS: ${{ steps.pr_guard.outputs.status }}
           PR_SIZE: ${{ steps.pr_guard.outputs.pr-size }}
           DIFF_SHA: ${{ steps.pr_guard.outputs.diff-sha256 }}
+          PESCO_MODE: ${{ steps.pr_guard.outputs.pesco-mode }}
+          PESCO_TOPOLOGY: ${{ steps.pr_guard.outputs.pesco-topology }}
+          PESCO_RISK: ${{ steps.pr_guard.outputs.pesco-risk }}
         run: |
           [[ "$PR_STATUS" == "SUCCEEDED" ]]
           [[ -n "$PR_SIZE" ]]
           [[ "${#DIFF_SHA}" -eq 64 ]]
+          [[ "$PESCO_MODE" == "local-lite" ]]
+          [[ -n "$PESCO_TOPOLOGY" ]]
+          [[ -n "$PESCO_RISK" ]]
       - id: fixture
         name: Start loopback control-plane fixture
         shell: bash

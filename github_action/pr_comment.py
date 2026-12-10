@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 
 from git_diff import CheckOutcome, GitDiffBundle
+from pesco_lite import PescoLiteAdvice
 
 STICKY_MARKER = "<!-- adaptorch-action-report -->"
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
@@ -37,26 +38,55 @@ def format_pr_guard_markdown(
     *,
     check_outcome: CheckOutcome | None = None,
     blocked: bool = False,
+    pesco_advice: PescoLiteAdvice | None = None,
 ) -> str:
-    """Render a concise PR diff summary and secret-guard comment (zero API key mode)."""
+    """Render a concise local PESCO-LITE & PR diff guard comment (zero API key mode)."""
     badge = "ALERT" if blocked else "OK"
+    if pesco_advice is not None:
+        heading = (
+            f"### AdaptOrch PESCO-LITE · PR Diff Guard "
+            f"(`{badge}` · `{pesco_advice.topology}` · Risk `{pesco_advice.risk}`)"
+        )
+    else:
+        heading = f"### AdaptOrch PR Diff Guard (`{badge}` · Size `{bundle.size_label}`)"
+
     lines = [
         STICKY_MARKER,
-        f"### AdaptOrch PR Diff Guard (`{badge}` · Size `{bundle.size_label}`)",
+        heading,
         "",
         "| Metric | Value |",
         "| --- | --- |",
+    ]
+    if pesco_advice is not None:
+        lines.extend([
+            f"| Mode | `{pesco_advice.mode}` (zero API key, 100% local runner) |",
+            f"| Review Topology | `{pesco_advice.topology}` |",
+            f"| Risk Tier | `{pesco_advice.risk}` |",
+        ])
+    lines.extend([
         f"| PR Size | `{bundle.size_label}` (`+{bundle.additions}` / `-{bundle.deletions}`) |",
         f"| Files Changed | `{bundle.changed_files}` (`{bundle.source_files}` source, `{bundle.test_files}` test) |",
         f"| Secret / Sensitive Alerts | `{len(bundle.secret_alerts)}` |",
         f"| Base Ref -> Head | `{bundle.base_ref}` -> `{bundle.head_sha[:12]}` |",
         f"| Diff SHA-256 | `{bundle.diff_sha256[:16]}` |",
-    ]
+    ])
     if check_outcome is not None:
         lines.append(
             f"| Check Command | exit `{check_outcome.exit_code}` "
             f"(`{check_outcome.duration_ms}ms`, sha `{check_outcome.stdout_sha256[:12]}`) |"
         )
+    if pesco_advice is not None:
+        lines.extend([
+            "",
+            f"> **PESCO-LITE Advice:** {pesco_advice.reason}",
+            "",
+            "#### PESCO-LITE Structural Checks",
+            "",
+            "| Guard Check | Status | Detail |",
+            "| --- | --- | --- |",
+        ])
+        for item in pesco_advice.checks:
+            lines.append(f"| `{item.name}` | `{item.status}` | {item.detail} |")
     if bundle.source_files > 0 and bundle.test_files == 0:
         lines.extend([
             "",
