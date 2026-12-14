@@ -2,7 +2,8 @@
 
 Zero proprietary engine algorithms, tampering heuristics, or verdict formulas live here.
 Without api-key, runs generic PR git diff summary + secret-leak guard + sticky PR comment.
-With api-key, submits runs (with optional sanitized git diff) to the remote AdaptOrch service.
+With audit-command, runs a separate CLI and optionally submits a Zero-Source packet.
+Otherwise api-key selects remote AdaptOrch runs with optional sanitized git diff.
 """
 
 from __future__ import annotations
@@ -29,11 +30,14 @@ from adaptorch_client import (
     PollPolicy,
     ProviderCredential,
 )
+from audit_bridge import command_environment, run_audit
 from git_diff import (
     DEFAULT_DIFF_MAX_BYTES,
     MAX_DIFF_MAX_BYTES,
     MIN_DIFF_MAX_BYTES,
     collect_git_diff,
+    command_argv,
+    event_base_sha,
     format_diff_context,
     parse_pathspecs,
     run_check_command,
@@ -198,9 +202,18 @@ def valid_run_id(value: str, secrets: tuple[str, ...]) -> str:
     return value
 
 
-def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
-    """Zero-API-Key Local PESCO-LITE Advisor, PR Diff Guard & Sticky PR Comment."""
+def execute_pr_guard(
+    values: dict[str, str], summary_holder: list[str], *,
+    audit_command: str = "", audit_policy: str = "never", upload_token: str = "",
+) -> None:
+    """Run the structural guard and any optional CLI audit in the same report."""
     diff_base_ref = os.environ.get("AO_DIFF_BASE_REF", "")
+    if audit_command and not diff_base_ref.strip():
+        diff_base_ref = event_base_sha()
+        if not diff_base_ref and os.environ.get("GITHUB_BASE_REF"):
+            diff_base_ref = "origin/" + os.environ["GITHUB_BASE_REF"]
+        if not diff_base_ref and os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+            fail("audit-command requires a fetched PR base. Set diff-base-ref.")
     diff_paths_raw = os.environ.get("AO_DIFF_PATHS", "")
     diff_exclude_raw = os.environ.get("AO_DIFF_EXCLUDE", "")
     diff_max_bytes = number(
@@ -225,7 +238,7 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
             include_paths=include_paths,
             exclude_patterns=exclude_patterns,
             max_bytes=diff_max_bytes,
-            runtime_secrets=(github_token,),
+            runtime_secrets=(github_token, os.environ.get("AO_API_KEY", "")),
         )
     except ValueError as exc:
         fail(str(exc))
@@ -233,7 +246,10 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
     check_outcome = None
     if check_command:
         try:
-            check_outcome = run_check_command(workspace_root(), check_command)
+            check_outcome = run_check_command(
+                workspace_root(), check_command,
+                env=command_environment() if audit_command else None,
+            )
         except ValueError as exc:
             fail(str(exc))
 
@@ -250,14 +266,24 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
     secret_blocked = fail_on_secrets and len(bundle.secret_alerts) > 0
     check_failed = check_outcome is not None and check_outcome.exit_code != 0
     size_blocked = advice.size_exceeded
-    blocked = secret_blocked or check_failed or size_blocked
+    audit = None
+    checks = advice.checks_summary()
+    if audit_command:
+        audit = run_audit(workspace_root(), bundle, audit_command, upload_token=upload_token)
+        set_output(values, "audit-verdict", audit.status)
+        set_output(values, "audit-upload-status", audit.upload)
+        checks += f",test-tampering={audit.status}"
+        if audit.status == "ERROR" or audit.upload == "error":
+            print(f"::warning::{audit.detail}", flush=True)
+    audit_blocked = audit is not None and audit.blocks(audit_policy)
+    blocked = secret_blocked or check_failed or size_blocked or audit_blocked
 
     set_output(values, "status", "FAILED" if blocked else "SUCCEEDED")
     set_output(values, "pesco-mode", advice.mode)
     set_output(values, "pesco-topology", advice.topology)
     set_output(values, "pesco-risk", advice.risk)
     set_output(values, "pesco-reason", advice.reason)
-    set_output(values, "pesco-checks", advice.checks_summary())
+    set_output(values, "pesco-checks", checks)
     set_output(values, "diff-sha256", bundle.diff_sha256)
     set_output(values, "diff-files", str(bundle.changed_files))
     set_output(values, "diff-bytes", str(bundle.diff_bytes))
@@ -285,6 +311,7 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
         check_outcome=check_outcome,
         blocked=blocked,
         pesco_advice=advice,
+        audit=audit,
     )
     summary_holder.append(markdown)
 
@@ -318,6 +345,19 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
             f"PR size {bundle.size_label} meets or exceeds max-pr-size={max_pr_size.upper()}; "
             "split the PR or adjust max-pr-size."
         )
+    if audit_blocked:
+        fail(f"Audit did not satisfy audit-fail-on={audit_policy}. See test-tampering in the summary.")
+
+
+def require_same_repo_pr() -> None:
+    try:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        source = event["pull_request"]["head"]["repo"]["full_name"]
+        if source and source == os.environ["GITHUB_REPOSITORY"]:
+            return
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    fail("audit-upload requires a trusted same-repository pull request.")
 
 
 def execute(values: dict[str, str], summary_holder: list[str]) -> None:
@@ -335,22 +375,42 @@ def execute(values: dict[str, str], summary_holder: list[str]) -> None:
     idempotency = os.environ.get("AO_IDEMPOTENCY_KEY", "")
     report_file = os.environ.get("AO_REPORT_FILE", "")
 
+    command = os.environ.get("AO_AUDIT_COMMAND", "").strip()
+    upload = parse_bool("AO_AUDIT_UPLOAD", default=False)
+    policy = os.environ.get("AO_AUDIT_FAIL_ON", "never").strip().lower() or "never"
+    if policy not in {"never", "fail", "hold"}:
+        fail("audit-fail-on must be never, fail or hold.")
+    if not command and (upload or policy != "never"):
+        fail("audit-upload and audit-fail-on require audit-command.")
+    if upload and not token:
+        fail("audit-upload requires api-key.")
+    verification = os.environ.get("AO_VERIFICATION", "") or "report"
+    remote_only = any((prompt.strip(), spec_file, resume, provider, model, provider_key, report_file))
+    if command:
+        if upload and os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+            require_same_repo_pr()
+        if (remote_only or context_file or idempotency or verification == "required"
+                or parse_bool("AO_INCLUDE_GIT_DIFF", default=False)):
+            fail("Use a separate step for audit-command and hosted run inputs.")
+        if os.environ.get("GITHUB_EVENT_NAME") == "pull_request_target":
+            fail("Do not execute audit-command in pull_request_target.")
+        if os.environ.get("AO_DIFF_PATHS", "").strip() or os.environ.get("AO_DIFF_EXCLUDE", "").strip():
+            fail("audit-command scans the full tracked diff. Remove diff-paths and diff-exclude.")
+        try:
+            command_argv(command, "audit-command")
+        except ValueError as exc:
+            fail(str(exc))
+        execute_pr_guard(
+            values, summary_holder, audit_command=command, audit_policy=policy,
+            upload_token=token if upload else "",
+        )
+        return
     if not token:
-        remote_only = any((
-            prompt.strip(),
-            spec_file,
-            resume,
-            provider,
-            model,
-            provider_key,
-            report_file,
-        ))
         if remote_only:
             fail("api-key is required for remote runs. Store it in GitHub Actions secrets.")
         execute_pr_guard(values, summary_holder)
         return
 
-    verification = os.environ.get("AO_VERIFICATION", "") or "report"
     include_git_diff = parse_bool("AO_INCLUDE_GIT_DIFF", default=False)
     diff_base_ref = os.environ.get("AO_DIFF_BASE_REF", "")
     diff_paths_raw = os.environ.get("AO_DIFF_PATHS", "")

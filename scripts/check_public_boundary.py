@@ -18,12 +18,14 @@ ALLOWED = {
     "action.yml",
     "assets/adaptorch-logo.svg",
     "assets/adaptorch-pesco-lite-hero.svg",
+    "github_action/audit_bridge.py",
     "github_action/git_diff.py",
     "github_action/main.py",
     "github_action/pesco_lite.py",
     "github_action/pr_comment.py",
     "github_action/tests/mock_server.py",
     "github_action/tests/test_action.py",
+    "github_action/tests/test_audit_bridge.py",
     "github_action/tests/test_git_diff_and_pr.py",
     "scripts/check_public_boundary.py",
     *(CLIENT + name for name in (
@@ -32,7 +34,7 @@ ALLOWED = {
         "report.py", "responses.py", "transport.py",
     )),
 }
-ALLOWED_INTERNAL_IMPORTS = {"adaptorch_client", "git_diff", "pesco_lite", "pr_comment"}
+ALLOWED_INTERNAL_IMPORTS = {"adaptorch_client", "audit_bridge", "git_diff", "pesco_lite", "pr_comment"}
 FORBIDDEN_SUFFIXES = {".so", ".pyd", ".pyc", ".pyo", ".whl", ".wasm", ".rs", ".dll", ".dylib"}
 
 SECRET_PATTERNS = {
@@ -111,6 +113,10 @@ def inspect_tree(root: Path = ROOT) -> list[str]:
                     names = [node.module]
                 for module in names:
                     module_root = module.split(".", 1)[0]
+                    if relative == "github_action/tests/test_audit_bridge.py" and module_root in {
+                        "main", "test_git_diff_and_pr",
+                    }:
+                        continue
                     if (
                         module_root not in ALLOWED_INTERNAL_IMPORTS
                         and module_root not in sys.stdlib_module_names
