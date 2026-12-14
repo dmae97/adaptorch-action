@@ -41,7 +41,7 @@
 
 **AdaptOrch PESCO-LITE PR Guard** (`dmae97/adaptorch-action@v1`) is the **zero-API-key, 100% local-runner GitHub Action** for [AdaptOrch](https://adaptorch.com) — bringing **deterministic PESCO-LITE review topology advice**, **PR diff blast-radius & size gating (`XS`–`XL`)**, **0-test source-edit alerts**, **secret/sensitive-file blocking**, and **one self-updating sticky PR comment** directly into CI for **Claude Code, Cursor, GitHub Copilot, and Codex** pull requests.
 
-Nothing leaves your GitHub runner in PESCO-LITE mode. No signup, no API key, no credit card, and zero proprietary engine binaries shipped in this repository.
+By default, PESCO-LITE sends no data to AdaptOrch. It can post a summary to GitHub. No signup, API key or credit card is required.
 
 ```text
 Pull Request → Local PESCO-LITE Structural Guard (0 API key) → Topology + Risk + 5 Checks → 1 Sticky PR Comment
@@ -79,6 +79,59 @@ jobs:
     <img src="https://github.com/dmae97/adaptorch-action/releases/download/v1.0.1/pr-diff-guard-demo.png" alt="AdaptOrch PESCO-LITE sticky PR comment screenshot" width="100%">
   </a>
 </p>
+
+---
+
+## What this guard cannot see
+
+A PR can change a test file and replace `assert total == 42` with `assert True`. The file still counts as touched. Even a green test run can miss that change.
+
+<a id="local-pesco-lite-vs-hosted-adaptorch"></a>
+
+### Local PESCO-LITE vs local audit vs hosted AdaptOrch
+
+| Capability | PESCO-LITE (this Action) | `adaptorch audit` (local CLI) | [Hosted AdaptOrch](https://adaptorch.com) |
+| --- | --- | --- | --- |
+| Setup | Keyless, runs on the GitHub runner | Requires an audit-enabled CLI, no key for local use | Account and [API key](https://adaptorch.com/app/api-keys) |
+| PR review | Size, modules, secret alerts, test-file changes and review topology | Inspects the test diff and observes a command | Separate hosted runs for routing and multi-model synthesis |
+| Test tampering | Checks file paths and optional command exit status | Can flag trivial assertions, new skips and removed assertions alongside code edits | The receipt endpoint evaluates a Zero-Source packet. It does not run the suite. |
+| Data and receipts | No AdaptOrch upload or receipt | Local result only by default | Explicit receipt uploads count toward the monthly allowance |
+
+Check that `adaptorch audit --help` works, then run this from the project root before staging your changes. The default diff covers unstaged changes to tracked files. For a committed PR, add `--base-ref origin/main` using your fetched base branch.
+
+```bash
+adaptorch audit --cmd "pytest -q" --claim-tests-passed --json
+```
+
+- **FAIL** when a claimed pass has no observed test command, or a command fails (including pytest exit 5 for no tests collected).
+- **HOLD** for review signals such as `assert True`, `it.skip` or assertions deleted alongside production changes.
+- **PASS** describes the observed checks. Every result has `correctness_claim: false`.
+
+If the command is missing, [check CLI availability with AdaptOrch](https://adaptorch.com/support). The public `adaptorch-mcp` server and `adaptorchctl` client do not provide this subcommand.
+
+### Claude Code Stop hook
+
+Merge this into `.claude/settings.json` in a trusted project with `jq`, pytest and the audit CLI installed. The hook treats each initial stop as a claim that tests passed. It skips the follow-up stop to avoid a loop.
+
+```json
+{
+  "hooks": {
+    "Stop": [{
+      "hooks": [{
+        "type": "command",
+        "timeout": 150,
+        "command": "retry=$(jq -r '.stop_hook_active') || exit 1; if [ \"$retry\" != true ]; then adaptorch audit --cmd \"pytest -q\" --claim-tests-passed --json >/dev/null || { echo 'Audit did not pass. Run adaptorch audit with --json and review the result.' >&2; exit 2; }; fi"
+      }]
+    }]
+  }
+}
+```
+
+The CLI returns 0 for PASS, 2 for HOLD and 1 for FAIL. The wrapper returns 2 to Claude Code on any nonzero audit exit, including setup errors.
+
+**[Get 30 free receipts/mo, no card](https://adaptorch.com/app/signup)**. Both examples above stay local and use no receipt quota. To record a hosted receipt, set `ADAPTORCH_CONTROL_PLANE_TOKEN` securely and add `--upload-url https://adaptorch.com/v1/receipts/audit` to the CLI invocation. Only the Zero-Source packet is submitted, without source, file paths or raw test output. If frequent uploads exceed 30 per month, [compare plans by volume](https://adaptorch.com/#pricing) (Plus $19, Pro $39, Team $79 per month).
+
+For a separate hosted PR review, use the Action's `api-key` with `include-git-diff: 'true'`. This sends a sanitized diff to the hosted run. For MCP integration, see [AdaptOrch MCP](https://github.com/dmae97/Adaptorch-MCP).
 
 ---
 
@@ -146,20 +199,6 @@ Run your test suite and enforce a PR size cap inside the same keyless PESCO-LITE
 
 ---
 
-## Local PESCO-LITE vs Hosted AdaptOrch
-
-| Capability | Local PESCO-LITE (`dmae97/adaptorch-action@v1`) | Hosted AdaptOrch ([adaptorch.com](https://adaptorch.com)) |
-| --- | --- | --- |
-| API key / signup required | **None (Zero API key)** | Free tier: **30 Zero-Source receipts/mo** (no card) · Plus $19 · Pro $39 · Team $79 |
-| Runs 100% inside GitHub runner | **Yes** (source never leaves runner) | Hosted engine + optional Zero-Source CLI (`adaptorch audit`) |
-| PESCO structural topology & risk advice | **Local PESCO-LITE** (open structural heuristics) | **Hosted PESCO routing engine** (DAG validation, policy & cost advice) |
-| PR size, blast radius, 0-test & secret guard | **Included** | Included + deep test-tampering checks (`assert True`, `it.skip`, deleted assertions) |
-| Multi-model synthesis & verifiable receipts | — | Included (`adaptorch-mcp`, CLI, Python SDK, or optional `api-key` escalation) |
-
-> Need hosted AdaptOrch verification or MCP integration inside Claude Code / Cursor / Codex? See **[dmae97/Adaptorch-MCP](https://github.com/dmae97/Adaptorch-MCP)** or pass an optional `api-key` + `include-git-diff: 'true'` to escalate this Action to [adaptorch.com](https://adaptorch.com/app/api-keys).
-
----
-
 ## Architecture & security boundary
 
 - **Zero proprietary engine logic in this repository**: ships only open structural PR heuristics (`github_action/pesco_lite.py`), standard `git diff` plumbing + credential redaction (`github_action/git_diff.py`), sticky PR comment formatting (`github_action/pr_comment.py`), and stdlib HTTP transport (`packages/adaptorch-client`). All private AdaptOrch routing and verification algorithms remain exclusively on the hosted service. Enforced on every CI run by `scripts/check_public_boundary.py`.
@@ -214,7 +253,7 @@ It tags its PR comment with `<!-- adaptorch-action-report -->` and updates that 
 
 ## Agent discovery & comparisons
 
-- **Start free (no card)**: 30 Zero-Source local receipts/month via `adaptorch audit` → [adaptorch.com/app/signup](https://adaptorch.com/app/signup)
+- **Start free (no card)**: 30 Zero-Source receipts/month with explicit audit uploads → [adaptorch.com/app/signup](https://adaptorch.com/app/signup)
 - **Plans & 14-day free trial**: [adaptorch.com/app/pricing](https://adaptorch.com/app/pricing) · [pricing.txt](https://adaptorch.com/pricing.txt)
 - **Companion repos**: [dmae97/Adaptorch-MCP](https://github.com/dmae97/Adaptorch-MCP) (MCP Server, CLI & Python SDK) · [dmae97/adaptorch-claude-plugin](https://github.com/dmae97/adaptorch-claude-plugin) (Claude Code Plugin)
 - **Verification guides & demo**: [Verify AI-Generated Code](https://adaptorch.com/verify-ai-generated-code/) · [AI Code Review Before Merge](https://adaptorch.com/ai-code-review-before-merge/) · [Agent Run Record](https://adaptorch.com/agent-run-record/) · [Interactive Demo](https://adaptorch.com/demo/)
