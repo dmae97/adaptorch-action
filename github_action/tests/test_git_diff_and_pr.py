@@ -359,6 +359,8 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertEqual(out["pesco-risk"], "LOW")
         self.assertIn("secret-hygiene=PASS", out["pesco-checks"])
         self.assertIn("local-check-command=PASS", out["pesco-checks"])
+        self.assertNotIn("utm_campaign", str(self.gh.comments[0]["body"]))
+        self.assertNotIn("adaptorch audit", self.summary.read_text())
 
     def test_zero_api_key_pr_diff_guard_blocks_leaked_secret_without_printing_value(self) -> None:
         self._git("checkout", "-b", "feat/no-key-secret")
@@ -390,7 +392,7 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("without shell operators", proc.stderr)
 
-    def test_context_aware_conversion_bridge_for_zero_test_and_large_prs(self) -> None:
+    def test_audit_link_tracks_test_warnings_and_failures_in_one_sticky_comment(self) -> None:
         self._git("checkout", "-b", "feat/zero-test-bridge")
         (self.repo / "src" / "billing.py").write_text("PRICE = 49\n", encoding="utf-8")
         self._git("add", ".")
@@ -405,10 +407,34 @@ class GitDiffAndPRTest(unittest.TestCase):
         body = str(self.gh.comments[-1]["body"])
         self.assertIn("utm_campaign=zero-test-edit", body)
         self.assertIn("assert True", body)
-        self.assertIn("30 free local receipts/mo", body)
+        self.assertIn("30 free receipts/mo, no card", body)
+        self.assertIn("adaptorch audit", body)
+        self.assertIn("it.skip", body)
+        self.assertIn("deleted assertions", body)
+        self.assertIn("cannot tell if assertions were weakened", body)
+        self.assertEqual(body.count("utm_campaign="), 1)
         self.assertEqual(out["pesco-topology"], "SEQUENTIAL_CHECKLIST")
         self.assertEqual(out["pesco-risk"], "MEDIUM")
         self.assertIn("test-coverage-touch=WARN", out["pesco-checks"])
+
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "test_price.py").write_text("assert 49 > 0\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "add test file")
+        failed, result = self.run_action(
+            AO_API_KEY="", AO_DIFF_BASE_REF="main",
+            AO_CHECK_COMMAND=f'{sys.executable} -c "raise SystemExit(5)"',
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("local-check-command=FAIL", result["pesco-checks"])
+        self.assertIn("utm_campaign=check-failed", str(self.gh.comments[0]["body"]))
+
+        clean, result = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main")
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertEqual(result["pr-comment-action"], "updated")
+        self.assertEqual(len(self.gh.comments), 1)
+        self.assertNotIn("utm_campaign", str(self.gh.comments[0]["body"]))
+        self.assertEqual(len(self.ao.submissions), 0)
 
     def test_pesco_lite_parallel_module_split_and_max_pr_size_gate(self) -> None:
         self._git("checkout", "-b", "feat/multi-module-pesco")
@@ -452,6 +478,7 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertEqual(out_big["pesco-topology"], "ESCALATE_GUARD")
         self.assertEqual(out_big["pesco-risk"], "BLOCKED")
         self.assertIn("diff-scope=FAIL", out_big["pesco-checks"])
+        self.assertNotIn("adaptorch audit", self.summary.read_text())
 
 
 if __name__ == "__main__":

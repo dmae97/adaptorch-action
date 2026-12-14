@@ -114,40 +114,29 @@ def format_pr_guard_markdown(
         for item in bundle.top_files:
             lines.append(f"| `{item.path}` | `+{item.additions}` | `-{item.deletions}` |")
         lines.extend(["", "</details>"])
-    lines.extend([
-        "",
-        "---",
-        _pr_guard_bridge_footer(bundle),
-        "",
-    ])
-    return "\n".join(lines)
+    if pesco_advice is not None:
+        footer = _pr_guard_bridge_footer(pesco_advice)
+        if footer:
+            lines.extend(["", "---", footer])
+    return "\n".join([*lines, ""])
 
 
-def _pr_guard_bridge_footer(bundle: GitDiffBundle) -> str:
-    """Return a context-aware single-line upgrade bridge for free PR Diff Guard mode."""
-    base_url = "https://adaptorch.com/?utm_source=github-action&utm_medium=pr-comment"
-    if bundle.secret_alerts:
-        return (
-            "<sub>Blocked potential secret or sensitive-file changes before merge. "
-            "Need deep AI-agent test-tampering checks (`assert True`, `it.skip`, deleted "
-            f"assertions) & hosted verification? [30 free receipts/mo →]({base_url}&utm_campaign=secret-alert)</sub>"
-        )
-    if bundle.source_files > 0 and bundle.test_files == 0:
-        return (
-            "<sub>Source files changed with `0` test files updated. "
-            "Catch AI agents faking green tests (`assert True`, `it.skip`, 0 tests run) "
-            f"with [30 free local receipts/mo at adaptorch.com →]({base_url}&utm_campaign=zero-test-edit)</sub>"
-        )
-    if bundle.size_label in {"L", "XL"}:
-        return (
-            f"<sub>Large PR (`{bundle.size_label}`) detected. "
-            "Add deep AI-agent test-tampering checks (`assert True`, `it.skip`, deleted assertions) "
-            f"with [30 free receipts/mo at adaptorch.com →]({base_url}&utm_campaign=large-pr)</sub>"
-        )
+def _pr_guard_bridge_footer(advice: PescoLiteAdvice) -> str:
+    """Invite a local audit only when a test-related check needs attention."""
+    checks = {item.name: item.status for item in advice.checks}
+    if checks.get("test-coverage-touch") == "WARN":
+        campaign = "zero-test-edit"
+        boundary = "This guard checks whether test files changed. It cannot tell if assertions were weakened."
+    elif checks.get("local-check-command") == "FAIL":
+        campaign = "check-failed"
+        boundary = "This guard reports the command exit code. It cannot tell if assertions were weakened."
+    else:
+        return ""
+
+    url = f"https://adaptorch.com/?utm_source=github-action&utm_medium=pr-comment&utm_campaign={campaign}"
     return (
-        "<sub>Free AI Agent PR Diff Guard by [AdaptOrch](https://adaptorch.com) (no API key). "
-        "Want deep test-tampering checks & hosted verification? "
-        f"Add `api-key` or get [30 free receipts/mo →]({base_url}&utm_campaign=clean-pr)</sub>"
+        f"<sub>{boundary} [`adaptorch audit`]({url}) flags `assert True`, `it.skip` and deleted "
+        "assertions locally (30 free receipts/mo, no card).</sub>"
     )
 
 
