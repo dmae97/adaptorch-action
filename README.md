@@ -95,7 +95,7 @@ A PR can change a test file and replace `assert total == 42` with `assert True`.
 | Setup | Keyless, runs on the GitHub runner | Requires an audit-enabled CLI, no key for local use | Account and [API key](https://adaptorch.com/app/api-keys) |
 | PR review | Size, modules, secret alerts, test-file changes and review topology | Inspects the test diff and observes a command | Separate hosted runs for routing and multi-model synthesis |
 | Test tampering | Checks file paths and optional command exit status | Can flag trivial assertions, new skips and removed assertions alongside code edits | The receipt endpoint evaluates a Zero-Source packet. It does not run the suite. |
-| Data and receipts | No AdaptOrch upload or receipt | Local result only by default | Explicit receipt uploads count toward the monthly allowance |
+| Data and receipts | No AdaptOrch upload or receipt | Local result only by default | Free plan covers 30 Zero-Source receipts/mo via explicit upload |
 
 Check that `adaptorch audit --help` works, then run this from the project root before staging your changes. The default diff covers unstaged changes to tracked files. For a committed PR, add `--base-ref origin/main` using your fetched base branch.
 
