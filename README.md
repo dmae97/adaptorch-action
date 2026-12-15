@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/marketplace/actions/adaptorch-pesco-lite-pr-guard"><img alt="GitHub Marketplace v1.1.0" src="https://img.shields.io/badge/GitHub_Marketplace-v1.1.0-141414?style=flat-square&logo=github"></a>
+  <a href="https://github.com/marketplace/actions/adaptorch-pesco-lite-pr-guard"><img alt="Latest GitHub release" src="https://img.shields.io/github/v/release/dmae97/adaptorch-action?label=GitHub%20release&amp;color=141414&amp;style=flat-square&amp;logo=github"></a>
   <img alt="Zero API Key PESCO-LITE" src="https://img.shields.io/badge/PESCO--LITE-Zero%20API%20Key-0f766e?style=flat-square">
   <img alt="Python 3.11 and 3.12" src="https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?style=flat-square&logo=python&logoColor=white">
   <a href="https://github.com/dmae97/Adaptorch-MCP/pull/32"><img alt="Live Demo PR" src="https://img.shields.io/badge/Live_Demo_PR-Adaptorch--MCP%20%2332-b8261f?style=flat-square"></a>
