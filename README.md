@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/marketplace/actions/adaptorch-pesco-lite-pr-guard"><img alt="GitHub Marketplace v1.1.0" src="https://img.shields.io/badge/GitHub_Marketplace-v1.1.0-141414?style=flat-square&logo=github"></a>
+  <a href="https://github.com/marketplace/actions/adaptorch-pesco-lite-pr-guard"><img alt="Latest GitHub release" src="https://img.shields.io/github/v/release/dmae97/adaptorch-action?label=GitHub%20release&amp;color=141414&amp;style=flat-square&amp;logo=github"></a>
   <img alt="Zero API Key PESCO-LITE" src="https://img.shields.io/badge/PESCO--LITE-Zero%20API%20Key-0f766e?style=flat-square">
   <img alt="Python 3.11 and 3.12" src="https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?style=flat-square&logo=python&logoColor=white">
   <a href="https://github.com/dmae97/Adaptorch-MCP/pull/32"><img alt="Live Demo PR" src="https://img.shields.io/badge/Live_Demo_PR-Adaptorch--MCP%20%2332-b8261f?style=flat-square"></a>
@@ -199,9 +199,41 @@ Run your test suite and enforce a PR size cap inside the same keyless PESCO-LITE
 
 ---
 
+## Optional test audit on the runner
+
+This feature requires an Action revision with `audit-command`. The v1.1.1 release has the five structural checks only. Pin a trusted, audit-enabled CLI build in your runner image outside the checkout. Check `adaptorch audit --help` before enabling the step. The Action does not install or bundle the CLI.
+
+In a workflow that has already checked out this Action revision at `./`, the step looks like this:
+
+```yaml
+- uses: ./
+  with:
+    audit-command: pytest -q
+    audit-fail-on: never
+    audit-upload: 'false'
+```
+
+For another repository, replace `./` with the reviewed Action revision. Check out the project with `fetch-depth: 0` and `persist-credentials: false`. Use trusted code and an isolated runner. Test commands execute project code with the runner's permissions. Never supply secrets to untrusted jobs. The audit refuses `pull_request_target` and refuses receipt uploads from fork PRs.
+
+The CLI compares a clean tracked checkout with the merge base and runs the command with `--claim-tests-passed`. The sixth row, `test-tampering`, combines the local command result and diff signals. A FAIL can mean the command failed. A HOLD asks for review. Structural risk and topology still describe the five original checks. The two command inputs run independently, so avoid setting both to the same suite.
+
+| `audit-fail-on` | HOLD | FAIL | CLI error or unconfirmed upload |
+| --- | --- | --- | --- |
+| `never` (default) | Report | Report | Report |
+| `fail` | Report | Block | Block |
+| `hold` | Block | Block | Block |
+
+Input errors and existing guard failures still fail the step. The audit scans the full tracked diff, independently of the summary byte limit. Path filters are rejected in audit mode. The CLI and any separate check command receive a restricted environment without the Action tokens. This does not sandbox project code.
+
+**Optional receipt submission.** For trusted jobs only, add `audit-upload: 'true'` and `api-key: ${{ secrets.ADAPTORCH_API_KEY }}`. Only the validated Zero-Source packet goes to `https://adaptorch.com/v1/receipts/audit`. The Action checks the response shape, run ID and verdict. It does not independently verify the signature or report a billing balance. An ambiguous response is never retried automatically.
+
+In audit mode, a key alone does not enable upload. The `api-url` input cannot redirect receipts. Use a separate step for hosted runs, prompts or `include-git-diff`.
+
+---
+
 ## Architecture & security boundary
 
-- **Zero proprietary engine logic in this repository**: ships only open structural PR heuristics (`github_action/pesco_lite.py`), standard `git diff` plumbing + credential redaction (`github_action/git_diff.py`), sticky PR comment formatting (`github_action/pr_comment.py`), and stdlib HTTP transport (`packages/adaptorch-client`). All private AdaptOrch routing and verification algorithms remain exclusively on the hosted service. Enforced on every CI run by `scripts/check_public_boundary.py`.
+- **Zero proprietary engine logic in this repository**: ships only open structural PR heuristics (`github_action/pesco_lite.py`), standard `git diff` plumbing + credential redaction (`github_action/git_diff.py`), sticky PR comment formatting (`github_action/pr_comment.py`), and stdlib HTTP transport (`packages/adaptorch-client`). The optional audit adapter validates the wire format and calls a separate executable. No detection engine is bundled. Enforced on every CI run by `scripts/check_public_boundary.py`.
 - **Hardened execution**: executes `git` and optional `check-command` strictly with `shell=False`, `--no-ext-diff`, `--no-textconv`, ref/path validation, and `--` pathspec separation.
 - **Secret protection**: emits inline PR annotations (`::error`) without ever printing secret values, excludes `.env*`, `*.pem`, `*.key`, SSH keys, and lockfiles, and redacts matched tokens.
 
@@ -211,6 +243,9 @@ Run your test suite and enforce a PR size cap inside the same keyless PESCO-LITE
 
 | Input | Default | Description |
 | --- | --- | --- |
+| `audit-command` | unset | Run a test command through a preinstalled audit CLI and append a sixth check. |
+| `audit-upload` | `'false'` | Submit a Zero-Source packet with an API key. Requires `audit-command`. |
+| `audit-fail-on` | `never` | Choose `never`, `fail` or `hold`. |
 | `check-command` | — | Optional single local command (`shell=False`) to run in keyless PESCO-LITE mode (e.g. `pytest -q`, `npm test`). |
 | `fail-on-secrets` | `'true'` | Fail the workflow when potential secrets or sensitive files appear in the PR diff. |
 | `max-pr-size` | `'off'` | Optional local PESCO-LITE size cap (`off`, `L`, or `XL`). Fails when PR size meets or exceeds the cap. |
@@ -219,18 +254,20 @@ Run your test suite and enforce a PR size cap inside the same keyless PESCO-LITE
 | `diff-max-bytes` | `'12288'` | Max UTF-8 bytes of sanitized diff (`1024`–`524288`). |
 | `comment-on-pr` | `'true'` | Create or update one sticky PR comment (`<!-- adaptorch-action-report -->`). |
 | `github-token` | `${{ github.token }}` | GitHub token used only for the sticky PR comment API call. |
-| `api-key` | — | *Optional.* Omit for keyless PESCO-LITE mode; pass only if escalating to hosted [adaptorch.com](https://adaptorch.com) runs. |
+| `api-key` | — | Enables hosted runs without `audit-command`. In audit mode used only for explicit receipt uploads. |
 
 ## Outputs
 
 | Output | Description |
 | --- | --- |
-| `status` | `SUCCEEDED` or `FAILED` |
+| `status` | `SUCCEEDED` or `FAILED` for local mode, including any configured blocking policy |
+| `audit-verdict` | `PASS`, `HOLD`, `FAIL` or `ERROR` when enabled |
+| `audit-upload-status` | `disabled`, `skipped`, `accepted` or `error` when the audit is enabled |
 | `pesco-mode` | `local-lite` in keyless mode |
 | `pesco-topology` | `SINGLE_PASS`, `SEQUENTIAL_CHECKLIST`, `PARALLEL_MODULE_SPLIT`, or `ESCALATE_GUARD` |
 | `pesco-risk` | `LOW`, `MEDIUM`, `HIGH`, or `BLOCKED` |
 | `pesco-reason` | Concise deterministic rationale for the selected review topology |
-| `pesco-checks` | Ordered check trace (`secret-hygiene=...`, `diff-scope=...`, `test-coverage-touch=...`, `module-blast-radius=...`, `local-check-command=...`) |
+| `pesco-checks` | Ordered check trace (`secret-hygiene=...`, `diff-scope=...`, `test-coverage-touch=...`, `module-blast-radius=...`, `local-check-command=...`) and, if enabled, `test-tampering=...` |
 | `pr-size` / `additions` / `deletions` | Diff size bucket (`XS`–`XL`) and total line counts |
 | `diff-files` / `test-files` / `secret-alerts` | Changed files, modified test files, and detected secret/sensitive-file alerts |
 | `diff-sha256` / `diff-bytes` / `diff-truncated` | Sanitized diff digest and bounding metadata |
@@ -244,7 +281,7 @@ Run your test suite and enforce a PR size cap inside the same keyless PESCO-LITE
 No. By default `dmae97/adaptorch-action@v1` runs 100% locally inside your GitHub Actions runner with **zero API key, zero signup, and zero outbound requests** to AdaptOrch servers.
 
 ### Does this repository contain the private AdaptOrch engine?
-No. Local PESCO-LITE uses transparent, open structural diff heuristics (size bucket, module blast radius, test-file touch ratio, and credential regexes). The private AdaptOrch routing and verification engine runs exclusively on [adaptorch.com](https://adaptorch.com) and is never bundled here.
+No. Local PESCO-LITE uses transparent, open structural diff heuristics (size bucket, module blast radius, test-file touch ratio, and credential regexes). Hosted routing runs on [adaptorch.com](https://adaptorch.com). The optional audit runs a separately installed CLI on the runner.
 
 ### How does PESCO-LITE prevent PR comment spam?
 It tags its PR comment with `<!-- adaptorch-action-report -->` and updates that single comment in place on every push to the pull request.

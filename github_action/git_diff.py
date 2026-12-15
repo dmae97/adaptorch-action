@@ -206,7 +206,7 @@ def _run_git(workspace: Path, args: list[str]) -> subprocess.CompletedProcess[st
     )
 
 
-def _event_base_sha() -> str:
+def event_base_sha() -> str:
     event_path = os.environ.get("GITHUB_EVENT_PATH", "")
     if not event_path:
         return ""
@@ -270,7 +270,7 @@ def _resolve_raw_diff(
         except ValueError:
             pass
 
-    event_sha = _event_base_sha()
+    event_sha = event_base_sha()
     if event_sha:
         candidates.append((event_sha[:12], ["diff", *common_flags, f"{event_sha}...HEAD", *tail]))
         candidates.append((event_sha[:12], ["diff", *common_flags, event_sha, "HEAD", *tail]))
@@ -497,30 +497,37 @@ def format_diff_context(bundle: GitDiffBundle) -> str:
     return "\n".join(header)
 
 
+def command_argv(command: str, field: str) -> list[str]:
+    stripped = command.strip()
+    if not stripped:
+        raise ValueError(f"{field} must not be empty.")
+    if "`" in stripped or "$(" in stripped or "\n" in stripped or "\r" in stripped:
+        raise ValueError(f"{field} cannot include shell substitution or newlines.")
+    try:
+        argv = shlex.split(stripped)
+    except ValueError as exc:
+        raise ValueError(f"{field} has invalid shell quoting.") from exc
+    if not argv or any(token in UNSAFE_SHELL_TOKENS for token in argv):
+        raise ValueError(f"{field} must be a single command without shell operators.")
+
+    return argv
+
+
 def run_check_command(
     workspace: Path,
     command: str,
     *,
+    env: dict[str, str] | None = None,
     timeout_seconds: int = DEFAULT_CHECK_TIMEOUT_SECONDS,
 ) -> CheckOutcome:
     """Execute one optional check command with shell=False and return raw process metadata."""
-    stripped = command.strip()
-    if not stripped:
-        raise ValueError("check-command must not be empty.")
-    if "`" in stripped or "$(" in stripped or "\n" in stripped or "\r" in stripped:
-        raise ValueError("check-command cannot include shell substitution or newlines.")
-    try:
-        argv = shlex.split(stripped)
-    except ValueError as exc:
-        raise ValueError("check-command has invalid shell quoting.") from exc
-    if not argv or any(token in UNSAFE_SHELL_TOKENS for token in argv):
-        raise ValueError("check-command must be a single command without shell operators.")
-
+    argv = command_argv(command, "check-command")
     started = time.monotonic()
     try:
         proc = subprocess.run(
             argv,
             cwd=workspace,
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
@@ -538,7 +545,7 @@ def run_check_command(
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     return CheckOutcome(
-        command=stripped,
+        command=command.strip(),
         exit_code=exit_code,
         duration_ms=elapsed_ms,
         stdout_sha256=hashlib.sha256(combined).hexdigest(),

@@ -1,13 +1,24 @@
 name: AdaptOrch PESCO-LITE PR Guard
-description: 'Zero-API-key PESCO-LITE PR guard for Claude Code, Cursor & Copilot: topology advice, 0-test & secret alerts in 3 lines.'
+description: 'Keyless PR guard for Claude Code and Codex. AI code review with secret alerts and optional local test tampering checks.'
 author: ClassicMate
 branding:
   icon: shield
   color: red
 inputs:
   api-key:
-    description: Optional AdaptOrch API key for hosted remote runs. Omit to run free PR Diff Size, Secret Guard & Sticky PR Report.
+    description: Optional secret for hosted runs. In audit mode only used with audit-upload enabled.
     required: false
+  audit-command:
+    description: Optional test command for a preinstalled adaptorch audit CLI. Enables a sixth check in local mode.
+    required: false
+  audit-upload:
+    description: Submit the Zero-Source packet to adaptorch.com. Requires audit-command and api-key.
+    required: false
+    default: 'false'
+  audit-fail-on:
+    description: Block on hold (HOLD or FAIL), fail (FAIL only), or never. Errors also block in either strict mode.
+    required: false
+    default: 'never'
   check-command:
     description: Optional local check command (shell=False) to execute in free PR Diff Guard mode (e.g. pytest -q, npm test).
     required: false
@@ -88,6 +99,12 @@ inputs:
     required: false
     default: ${{ github.token }}
 outputs:
+  audit-verdict:
+    description: Local test audit (PASS, HOLD, FAIL or ERROR), absent when disabled.
+    value: ${{ steps.run.outputs.audit-verdict }}
+  audit-upload-status:
+    description: Receipt transport status (disabled, skipped, accepted or error), absent when audit is disabled.
+    value: ${{ steps.run.outputs.audit-upload-status }}
   run-id:
     description: ID of the submitted or resumed remote run (when api-key is set).
     value: ${{ steps.run.outputs.run-id }}
@@ -165,6 +182,9 @@ runs:
       env:
         ADAPTORCH_ACTION_PATH: ${{ github.action_path }}
         AO_API_KEY: ${{ inputs.api-key }}
+        AO_AUDIT_COMMAND: ${{ inputs.audit-command }}
+        AO_AUDIT_UPLOAD: ${{ inputs.audit-upload }}
+        AO_AUDIT_FAIL_ON: ${{ inputs.audit-fail-on }}
         AO_CHECK_COMMAND: ${{ inputs.check-command }}
         AO_FAIL_ON_SECRETS: ${{ inputs.fail-on-secrets }}
         AO_MAX_PR_SIZE: ${{ inputs.max-pr-size }}

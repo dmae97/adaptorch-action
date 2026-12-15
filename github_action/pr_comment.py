@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from audit_bridge import AuditResult
 from git_diff import CheckOutcome, GitDiffBundle
 from pesco_lite import PescoLiteAdvice
 
@@ -39,10 +40,15 @@ def format_pr_guard_markdown(
     check_outcome: CheckOutcome | None = None,
     blocked: bool = False,
     pesco_advice: PescoLiteAdvice | None = None,
+    audit: AuditResult | None = None,
 ) -> str:
-    """Render a concise local PESCO-LITE & PR diff guard comment (zero API key mode)."""
+    """Render a local guard comment and any optional audit result."""
     badge = "ALERT" if blocked else "OK"
-    if pesco_advice is not None:
+    if audit is not None and not blocked and (audit.status != "PASS" or audit.upload == "error"):
+        badge = "REVIEW"
+    if audit is not None:
+        heading = f"### AdaptOrch PESCO-LITE · PR Diff Guard (`{badge}` · Audit `{audit.status}`)"
+    elif pesco_advice is not None:
         heading = (
             f"### AdaptOrch PESCO-LITE · PR Diff Guard "
             f"(`{badge}` · `{pesco_advice.topology}` · Risk `{pesco_advice.risk}`)"
@@ -58,10 +64,14 @@ def format_pr_guard_markdown(
         "| --- | --- |",
     ]
     if pesco_advice is not None:
+        mode = "zero API key, 100% local runner"
+        if audit is not None:
+            mode = "local checks, " + ("upload disabled" if audit.upload == "disabled" else "upload requested")
         lines.extend([
-            f"| Mode | `{pesco_advice.mode}` (zero API key, 100% local runner) |",
+            f"| Mode | `{pesco_advice.mode}` ({mode}) |",
             f"| Review Topology | `{pesco_advice.topology}` |",
-            f"| Risk Tier | `{pesco_advice.risk}` |",
+            f"| Structural Risk | `{pesco_advice.risk}` |" if audit is not None
+            else f"| Risk Tier | `{pesco_advice.risk}` |",
         ])
     lines.extend([
         f"| PR Size | `{bundle.size_label}` (`+{bundle.additions}` / `-{bundle.deletions}`) |",
@@ -76,17 +86,24 @@ def format_pr_guard_markdown(
             f"(`{check_outcome.duration_ms}ms`, sha `{check_outcome.stdout_sha256[:12]}`) |"
         )
     if pesco_advice is not None:
+        if audit is None or audit.status == "PASS" or pesco_advice.risk == "BLOCKED":
+            lines.extend(["", f"> **PESCO-LITE Advice:** {pesco_advice.reason}"])
         lines.extend([
             "",
-            f"> **PESCO-LITE Advice:** {pesco_advice.reason}",
-            "",
-            "#### PESCO-LITE Structural Checks",
+            "#### PESCO-LITE Structural Checks" if audit is None else "#### PESCO-LITE Checks and Local Audit",
             "",
             "| Guard Check | Status | Detail |",
             "| --- | --- | --- |",
         ])
         for item in pesco_advice.checks:
             lines.append(f"| `{item.name}` | `{item.status}` | {item.detail} |")
+    if audit is not None:
+        lines.append(f"| `test-tampering` | `{audit.status}` | {audit.detail} |")
+        lines.extend(["", "Audit results are review signals (`correctness_claim: false`)."])
+        if audit.status == "HOLD":
+            lines.append("Review changed assertions, skips and test evidence before accepting this change.")
+        elif audit.status == "FAIL":
+            lines.append("Check the test command and its exit status before relying on a pass claim.")
     if bundle.source_files > 0 and bundle.test_files == 0:
         lines.extend([
             "",
@@ -114,7 +131,7 @@ def format_pr_guard_markdown(
         for item in bundle.top_files:
             lines.append(f"| `{item.path}` | `+{item.additions}` | `-{item.deletions}` |")
         lines.extend(["", "</details>"])
-    if pesco_advice is not None:
+    if pesco_advice is not None and audit is None:
         footer = _pr_guard_bridge_footer(pesco_advice)
         if footer:
             lines.extend(["", "---", footer])
