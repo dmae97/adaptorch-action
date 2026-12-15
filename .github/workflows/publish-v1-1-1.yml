@@ -7,7 +7,7 @@ permissions:
 jobs:
   release:
     if: github.repository == 'dmae97/adaptorch-action' && github.run_attempt == 1
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 4
     steps:
       - name: Publish the tested merge and move the v1 alias with a lease
@@ -23,6 +23,11 @@ jobs:
           gh auth setup-git
           git fetch -q --no-tags origin refs/heads/main:refs/remotes/origin/main refs/tags/v1:refs/tags/v1
           test "$(git rev-parse origin/main)" = "$TARGET"
+          if [[ "$(git rev-parse v1)" = "$TARGET" ]]; then
+            test "$(git ls-remote origin refs/tags/v1.1.1 | cut -f1)" = "$TARGET"
+            gh release view v1.1.1 --repo "$GITHUB_REPOSITORY" --json url
+            exit 0
+          fi
           test "$(git rev-parse v1)" = "$PREVIOUS"
           git merge-base --is-ancestor "$PREVIOUS" "$TARGET"
           test -z "$(git ls-remote origin refs/tags/v1.1.1)"
