@@ -199,6 +199,8 @@ class GitDiffAndPRTest(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )
@@ -344,7 +346,7 @@ class GitDiffAndPRTest(unittest.TestCase):
         proc, out = self.run_action(
             AO_API_KEY="",
             AO_DIFF_BASE_REF="main",
-            AO_CHECK_COMMAND=f"{sys.executable} -m unittest discover -s tests -q",
+            AO_CHECK_COMMAND=f"{Path(sys.executable).as_posix()} -m unittest discover -s tests -q",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(out["status"], "SUCCEEDED")
@@ -364,7 +366,7 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertIn("secret-hygiene=PASS", out["pesco-checks"])
         self.assertIn("local-check-command=PASS", out["pesco-checks"])
         self.assertNotIn("utm_campaign", str(self.gh.comments[0]["body"]))
-        self.assertNotIn("adaptorch audit", self.summary.read_text())
+        self.assertNotIn("adaptorch audit", self.summary.read_text(encoding="utf-8"))
 
     def test_zero_api_key_pr_diff_guard_blocks_leaked_secret_without_printing_value(self) -> None:
         self._git("checkout", "-b", "feat/no-key-secret")
@@ -385,7 +387,7 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertEqual(out["status"], "FAILED")
         self.assertEqual(out["secret-alerts"], "1")
         self.assertIn("::error file=src/billing.py,line=2,", proc.stdout)
-        self.assertNotIn(leaked, proc.stdout + proc.stderr + self.summary.read_text())
+        self.assertNotIn(leaked, proc.stdout + proc.stderr + self.summary.read_text(encoding="utf-8"))
         self.assertEqual(len(self.ao.submissions), 0)
 
     def test_zero_api_key_rejects_shell_injection_in_check_command(self) -> None:
@@ -423,7 +425,7 @@ class GitDiffAndPRTest(unittest.TestCase):
         self._git("commit", "-m", "add test file")
         failed, result = self.run_action(
             AO_API_KEY="", AO_DIFF_BASE_REF="main",
-            AO_CHECK_COMMAND=f'{sys.executable} -c "raise SystemExit(5)"',
+            AO_CHECK_COMMAND=f'{Path(sys.executable).as_posix()} -c "raise SystemExit(5)"',
         )
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("local-check-command=FAIL", result["pesco-checks"])
@@ -478,7 +480,7 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertEqual(out_big["pesco-topology"], "ESCALATE_GUARD")
         self.assertEqual(out_big["pesco-risk"], "BLOCKED")
         self.assertIn("diff-scope=FAIL", out_big["pesco-checks"])
-        self.assertNotIn("adaptorch audit", self.summary.read_text())
+        self.assertNotIn("adaptorch audit", self.summary.read_text(encoding="utf-8"))
 
     def test_sarif_receipt_env_isolation_and_docs_only_classification(self) -> None:
         self._git("checkout", "-b", "feat/docs-and-artifacts")
@@ -493,7 +495,7 @@ class GitDiffAndPRTest(unittest.TestCase):
             AO_SARIF_FILE="guard.sarif",
             AO_RECEIPT_FILE="guard-receipt.json",
             AO_CHECK_COMMAND=(
-                f'{sys.executable} -B -c '
+                f'{Path(sys.executable).as_posix()} -B -c '
                 '"import os, sys; sys.exit(1 if os.environ.get(\'AO_GITHUB_TOKEN\') else 0)"'
             ),
         )
@@ -535,8 +537,8 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertEqual(out["secret-alerts"], "2")
         self.assertEqual(out["pr-comment-action"], "created")
         self.assertEqual(len(self.gh.comments), 2)
-        self.assertNotIn("topsecretvalue9999", self.summary.read_text())
-        self.assertNotIn("unicodesecretvalue9999", self.summary.read_text())
+        self.assertNotIn("topsecretvalue9999", self.summary.read_text(encoding="utf-8"))
+        self.assertNotIn("unicodesecretvalue9999", self.summary.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
