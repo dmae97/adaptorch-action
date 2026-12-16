@@ -90,7 +90,11 @@ class _GHHandler(BaseHTTPRequestHandler):
         self.server.requests.append(("POST", self.path))
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8"))
-        comment = {"id": 501 + len(self.server.comments), "body": body["body"]}
+        comment = {
+            "id": 501 + len(self.server.comments),
+            "body": body["body"],
+            "user": {"login": "github-actions[bot]", "type": "Bot"},
+        }
         self.server.comments.append(comment)
         self._send(201, comment)
 
@@ -191,7 +195,7 @@ class GitDiffAndPRTest(unittest.TestCase):
         })
         env.update(overrides)
         proc = subprocess.run(
-            [sys.executable, "-I", str(ACTION)],
+            [sys.executable, "-I", "-B", str(ACTION)],
             env=env,
             capture_output=True,
             text=True,
@@ -406,12 +410,8 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertEqual(out["test-files"], "0")
         body = str(self.gh.comments[-1]["body"])
         self.assertIn("utm_campaign=zero-test-edit", body)
-        self.assertIn("assert True", body)
-        self.assertIn("30 free receipts/mo, no card", body)
-        self.assertIn("adaptorch audit", body)
-        self.assertIn("it.skip", body)
-        self.assertIn("deleted assertions", body)
-        self.assertIn("cannot tell if assertions were weakened", body)
+        self.assertIn("not a correctness proof", body)
+        self.assertIn("Zero-BYOK", body)
         self.assertEqual(body.count("utm_campaign="), 1)
         self.assertEqual(out["pesco-topology"], "SEQUENTIAL_CHECKLIST")
         self.assertEqual(out["pesco-risk"], "MEDIUM")
@@ -479,6 +479,64 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertEqual(out_big["pesco-risk"], "BLOCKED")
         self.assertIn("diff-scope=FAIL", out_big["pesco-checks"])
         self.assertNotIn("adaptorch audit", self.summary.read_text())
+
+    def test_sarif_receipt_env_isolation_and_docs_only_classification(self) -> None:
+        self._git("checkout", "-b", "feat/docs-and-artifacts")
+        (self.repo / "README.md").write_text("# Updated docs\n", encoding="utf-8")
+        self._git("add", "README.md")
+        self._git("commit", "-m", "docs only update")
+
+        proc, out = self.run_action(
+            AO_API_KEY="",
+            AO_DIFF_BASE_REF="main",
+            AO_COMMENT_ON_PR="false",
+            AO_SARIF_FILE="guard.sarif",
+            AO_RECEIPT_FILE="guard-receipt.json",
+            AO_CHECK_COMMAND=(
+                f'{sys.executable} -B -c '
+                '"import os, sys; sys.exit(1 if os.environ.get(\'AO_GITHUB_TOKEN\') else 0)"'
+            ),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out["pesco-topology"], "SINGLE_PASS")
+        self.assertEqual(out["pesco-risk"], "LOW")
+        self.assertEqual(len(out["sarif-sha256"]), 64)
+        self.assertEqual(len(out["receipt-sha256"]), 64)
+        sarif_doc = json.loads((self.repo / "guard.sarif").read_text(encoding="utf-8"))
+        self.assertEqual(sarif_doc["version"], "2.1.0")
+        receipt_doc = json.loads((self.repo / "guard-receipt.json").read_text(encoding="utf-8"))
+        self.assertTrue(receipt_doc["zero_source"])
+        self.assertTrue(receipt_doc["zero_byok"])
+        self.assertFalse(receipt_doc["is_correctness_proof"])
+        self.assertEqual(receipt_doc["receipt_sha256"], out["receipt-sha256"])
+
+    def test_spaces_unicode_sensitive_and_non_bot_sticky_comment_isolation(self) -> None:
+        self.gh.comments.append({
+            "id": 999,
+            "body": "<!-- adaptorch-action-report -->\nfake fork user marker",
+            "user": {"login": "fork-attacker", "type": "User"},
+        })
+        self._git("checkout", "-b", "feat/spaces-unicode-env")
+        space_dir = self.repo / "dir with space"
+        space_dir.mkdir()
+        (space_dir / ".env").write_text("PROD_SECRET=topsecretvalue9999\n", encoding="utf-8")
+        uni_dir = self.repo / "한글디렉토리"
+        uni_dir.mkdir()
+        (uni_dir / ".env").write_text("UNI_SECRET=unicodesecretvalue9999\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "add sensitive env files")
+
+        proc, out = self.run_action(
+            AO_API_KEY="",
+            AO_DIFF_BASE_REF="main",
+            AO_FAIL_ON_SECRETS="true",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(out["secret-alerts"], "2")
+        self.assertEqual(out["pr-comment-action"], "created")
+        self.assertEqual(len(self.gh.comments), 2)
+        self.assertNotIn("topsecretvalue9999", self.summary.read_text())
+        self.assertNotIn("unicodesecretvalue9999", self.summary.read_text())
 
 
 if __name__ == "__main__":

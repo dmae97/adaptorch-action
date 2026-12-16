@@ -22,6 +22,7 @@ from adaptorch_client.provider import ProviderCredential, sanitize_error
 
 _MAX_REQUEST_BYTES = 8 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_ERROR_BODY_BYTES = 65_536
 # Saved run reports embed the run's output (up to 2 MiB) several times in a PDF.
 MAX_DOCUMENT_BYTES = 32 * 1024 * 1024
 _MAX_ERROR_CODE_LENGTH = 100
@@ -94,10 +95,8 @@ class RequestSpec:
     timeout_seconds: float | None = None
 
     def __post_init__(self) -> None:
-        if self.provider_credential is not None and (self.method, self.path) not in {
-            ("POST", "/v1/runs"), ("POST", "/v1/mcp"),
-        }:
-            raise ValueError("provider_credential is allowed only for run submission")
+        if self.provider_credential is not None:
+            raise ValueError("byok_removed: per-request provider_credential is disabled")
         if self.timeout_seconds is not None:
             if type(self.timeout_seconds) not in (int, float):
                 raise ValueError("timeout_seconds must be positive and finite")
@@ -145,13 +144,14 @@ class HTTPTransport:
             **{
                 name: value
                 for name, value in (spec.headers or {}).items()
-                if name.lower() not in {"authorization", "x-api-key", "x-provider"}
+                if name.lower() not in {"authorization", "x-api-key", "x-provider", "x-byok"}
                 and not name.lower().startswith("x-provider-")
+                and not name.lower().startswith("x-byok-")
             },
             **self._config.auth_headers,
         }
         if spec.provider_credential is not None:
-            headers.update(spec.provider_credential.headers)
+            raise ValueError("byok_removed: per-request provider_credential is disabled")
         if body is not None:
             headers["Content-Type"] = "application/json"
 
@@ -238,7 +238,7 @@ class HTTPTransport:
         credential: ProviderCredential | None,
     ) -> AdaptOrchAPIError:
         try:
-            body = self._read_bounded(error)
+            body = self._read_bounded(error, _MAX_ERROR_BODY_BYTES)
             decoded = self._decode_mapping(body)
         except (AdaptOrchAPIError, HTTPException, OSError):
             return AdaptOrchAPIError(

@@ -1,4 +1,4 @@
-"""Loopback fixture for exercising action.yml on a GitHub-hosted runner."""
+"""Loopback Zero-BYOK fixture for exercising action.yml on a GitHub-hosted runner."""
 
 from __future__ import annotations
 
@@ -7,6 +7,13 @@ import sys
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+
+def _has_forbidden_byok_header(headers: object) -> bool:
+    return any(
+        key.lower().startswith(("x-provider", "x-byok"))
+        for key in headers  # type: ignore[attr-defined]
+    )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -19,6 +26,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:
+        if _has_forbidden_byok_header(self.headers):
+            self.respond(400, {"error": {"code": "byok_removed", "message": "BYOK disabled"}})
+            return
         try:
             uuid.UUID(self.headers.get("Idempotency-Key", ""))
             length = int(self.headers.get("Content-Length", "0"))
@@ -26,8 +36,6 @@ class Handler(BaseHTTPRequestHandler):
             valid = (
                 self.path == "/v1/runs"
                 and self.headers.get("X-API-Key") == "ado_mock_key"
-                and self.headers.get("X-Provider") == "openai"
-                and self.headers.get("X-Provider-Key") == "mock_provider_key"
                 and task["subtasks"][0]["description"] == "Test the Action."
             )
         except (ValueError, KeyError, IndexError, TypeError):
@@ -35,8 +43,7 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(201 if valid else 400, {"run_id": "mock-run", "status": "QUEUED"})
 
     def do_GET(self) -> None:
-        if (self.headers.get("X-API-Key") != "ado_mock_key"
-                or any(key.lower().startswith("x-provider") for key in self.headers)):
+        if self.headers.get("X-API-Key") != "ado_mock_key" or _has_forbidden_byok_header(self.headers):
             self.respond(400, {})
         elif self.path == "/v1/runs/mock-run":
             self.respond(200, {"run_id": "mock-run", "status": "SUCCEEDED"})

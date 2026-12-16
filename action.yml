@@ -1,24 +1,42 @@
 name: AdaptOrch PESCO-LITE PR Guard
-description: 'Zero-API-key PESCO-LITE PR guard for Claude Code, Cursor & Copilot: topology advice, 0-test & secret alerts in 3 lines.'
+description: 'Zero-API-key PESCO-LITE PR guard for AI coding agents: topology advice, SARIF, secret guard & Zero-Source receipts.'
 author: ClassicMate
 branding:
   icon: shield
   color: red
 inputs:
   api-key:
-    description: Optional AdaptOrch API key for hosted remote runs. Omit to run free PR Diff Size, Secret Guard & Sticky PR Report.
+    description: Optional AdaptOrch API key for hosted remote runs. Omit to run free keyless PESCO-LITE PR Guard, SARIF & Receipt mode.
     required: false
   check-command:
-    description: Optional local check command (shell=False) to execute in free PR Diff Guard mode (e.g. pytest -q, npm test).
+    description: Optional local check command (shell=False, stripped secret env) in keyless PR Guard mode (e.g. pytest -q, npm test).
     required: false
+  check-timeout-seconds:
+    description: Maximum wall-clock timeout in seconds for optional check-command (5 to 3600; default 300).
+    required: false
+    default: '300'
   fail-on-secrets:
     description: Fail the workflow when potential secrets or sensitive files (.env, *.pem, *.key) appear in the PR diff.
     required: false
     default: 'true'
+  fail-on-zero-tests:
+    description: Fail the workflow when executable source files change with zero test files updated in the PR diff.
+    required: false
+    default: 'false'
   max-pr-size:
-    description: Optional local PESCO-LITE PR size gate (off, L, or XL). Fails if PR size meets or exceeds the cap.
+    description: Optional local PESCO-LITE PR size gate (off, S, M, L, or XL). Fails if PR size meets or exceeds the cap.
     required: false
     default: 'off'
+  annotations:
+    description: Emit inline GitHub Actions annotations (::error / ::warning) for secret alerts, CI workflow touches, and shallow clones.
+    required: false
+    default: 'true'
+  sarif-file:
+    description: Optional new workspace-relative path to write a SARIF 2.1.0 report for GitHub Code Scanning (zero raw secrets).
+    required: false
+  receipt-file:
+    description: Optional new workspace-relative path to write a verifiable Zero-Source execution receipt JSON (hashes and counts only).
+    required: false
   include-git-diff:
     description: When api-key is set, opt-in sanitized git diff collection attached to global_context for remote evaluation.
     required: false
@@ -30,20 +48,23 @@ inputs:
     description: Optional comma- or newline-separated workspace-relative pathspecs to include in git diff.
     required: false
   diff-exclude:
-    description: Optional comma- or newline-separated glob patterns to exclude in addition to built-in sensitive files and lockfiles.
+    description: Optional comma- or newline-separated glob patterns to exclude from diff_text (secret scanning still covers hunks).
     required: false
   diff-max-bytes:
     description: Maximum UTF-8 bytes of sanitized git diff to attach (1024 to 524288; default 12288 for hosted 16 KiB JSON limit).
     required: false
     default: '12288'
   provider:
-    description: BYOK provider name, supplied together with provider-model and provider-api-key (remote mode only).
+    description: Deprecated (BYOK permanently removed). Omit this input.
+    deprecationMessage: 'BYOK removed (Zero-BYOK). Omit provider inputs; use keyless PESCO-LITE or hosted api-key only.'
     required: false
   provider-model:
-    description: BYOK model name (remote mode only).
+    description: Deprecated (BYOK permanently removed). Omit this input.
+    deprecationMessage: 'BYOK removed (Zero-BYOK). Omit provider-model; use keyless PESCO-LITE or hosted api-key only.'
     required: false
   provider-api-key:
-    description: BYOK provider key; pass a GitHub Actions secret (remote mode only).
+    description: Deprecated (BYOK permanently removed). Omit this input.
+    deprecationMessage: 'BYOK removed (Zero-BYOK). Omit provider-api-key; use keyless PESCO-LITE or hosted api-key only.'
     required: false
   prompt:
     description: Remote task prompt; optional when include-git-diff is true, otherwise choose one of prompt, run-spec-file, or resume-run-id.
@@ -80,7 +101,7 @@ inputs:
     description: Optional new workspace-relative path to save the terminal remote run JSON report.
     required: false
   comment-on-pr:
-    description: Post or update one sticky PR comment on pull_request events.
+    description: Post or update one bot-owned sticky PR comment on pull_request events.
     required: false
     default: 'true'
   github-token:
@@ -109,6 +130,15 @@ outputs:
   pesco-checks:
     description: Compact summary of ordered local PESCO-LITE structural guard checks.
     value: ${{ steps.run.outputs.pesco-checks }}
+  pesco-plan-json:
+    description: Deterministic JSON review stage plan for CI automation or host-LLM handoff (keyless mode).
+    value: ${{ steps.run.outputs.pesco-plan-json }}
+  sarif-sha256:
+    description: SHA-256 of the generated SARIF 2.1.0 file, when sarif-file is set.
+    value: ${{ steps.run.outputs.sarif-sha256 }}
+  receipt-sha256:
+    description: Canonical SHA-256 self-digest of the generated Zero-Source receipt JSON, when receipt-file is set.
+    value: ${{ steps.run.outputs.receipt-sha256 }}
   result-status:
     description: Server-reported result status, when available (remote mode).
     value: ${{ steps.run.outputs.result-status }}
@@ -134,7 +164,7 @@ outputs:
     description: UTF-8 byte size of the sanitized git diff.
     value: ${{ steps.run.outputs.diff-bytes }}
   diff-truncated:
-    description: Whether the sanitized git diff was truncated to diff-max-bytes.
+    description: Whether the sanitized git diff was truncated to diff-max-bytes or raw scan cap.
     value: ${{ steps.run.outputs.diff-truncated }}
   pr-size:
     description: PR diff size bucket (XS, S, M, L, or XL).
@@ -148,11 +178,17 @@ outputs:
   test-files:
     description: Count of modified test files detected by path convention.
     value: ${{ steps.run.outputs.test-files }}
+  ci-files:
+    description: Count of modified CI/workflow or action definition files.
+    value: ${{ steps.run.outputs.ci-files }}
+  binary-files:
+    description: Count of modified binary files detected via git numstat.
+    value: ${{ steps.run.outputs.binary-files }}
   secret-alerts:
-    description: Count of detected credential patterns or sensitive-file edits.
+    description: Total count of detected credential patterns or sensitive-file edits.
     value: ${{ steps.run.outputs.secret-alerts }}
   check-exit-code:
-    description: Exit code of optional check-command in free PR Diff Guard mode.
+    description: Exit code of optional check-command in keyless PR Guard mode.
     value: ${{ steps.run.outputs.check-exit-code }}
   pr-comment-action:
     description: Sticky PR comment outcome (created, updated, skipped, or disabled).
@@ -166,8 +202,13 @@ runs:
         ADAPTORCH_ACTION_PATH: ${{ github.action_path }}
         AO_API_KEY: ${{ inputs.api-key }}
         AO_CHECK_COMMAND: ${{ inputs.check-command }}
+        AO_CHECK_TIMEOUT_SECONDS: ${{ inputs.check-timeout-seconds }}
         AO_FAIL_ON_SECRETS: ${{ inputs.fail-on-secrets }}
+        AO_FAIL_ON_ZERO_TESTS: ${{ inputs.fail-on-zero-tests }}
         AO_MAX_PR_SIZE: ${{ inputs.max-pr-size }}
+        AO_ANNOTATIONS: ${{ inputs.annotations }}
+        AO_SARIF_FILE: ${{ inputs.sarif-file }}
+        AO_RECEIPT_FILE: ${{ inputs.receipt-file }}
         AO_PROVIDER: ${{ inputs.provider }}
         AO_PROVIDER_MODEL: ${{ inputs.provider-model }}
         AO_PROVIDER_KEY: ${{ inputs.provider-api-key }}
@@ -188,4 +229,20 @@ runs:
         AO_REPORT_FILE: ${{ inputs.report-file }}
         AO_COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
         AO_GITHUB_TOKEN: ${{ inputs.github-token }}
-      run: python3 -I "$ADAPTORCH_ACTION_PATH/github_action/main.py"
+        AO_GITHUB_API_URL: ${{ github.api_url }}
+      run: |
+        set -euo pipefail
+        PY_BIN=""
+        for cand in python3 python; do
+          if command -v "$cand" >/dev/null 2>&1; then
+            if "$cand" -I -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+              PY_BIN="$cand"
+              break
+            fi
+          fi
+        done
+        if [[ -z "$PY_BIN" ]]; then
+          echo "::error::AdaptOrch Action requires Python 3.11 or newer on the runner (add actions/setup-python@v5)." >&2
+          exit 1
+        fi
+        exec "$PY_BIN" -I -B "$ADAPTORCH_ACTION_PATH/github_action/main.py"

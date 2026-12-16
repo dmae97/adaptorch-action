@@ -93,15 +93,12 @@ class ActionTest(unittest.TestCase):
             "AO_API_KEY": TOKEN,
             "AO_PROMPT": "Private task contents",
             "AO_IDEMPOTENCY_KEY": IDEMPOTENCY,
-            "AO_PROVIDER": "openai",
-            "AO_PROVIDER_MODEL": "example-model",
-            "AO_PROVIDER_KEY": PROVIDER_KEY,
             "AO_WAIT_TIMEOUT": "5",
             "AO_POLL_INTERVAL": "1",
         })
         env.update(changes)
         process = subprocess.run(
-            [sys.executable, "-I", str(ACTION)], env=env, capture_output=True, text=True, timeout=10
+            [sys.executable, "-I", "-B", str(ACTION)], env=env, capture_output=True, text=True, timeout=10
         )
         return process, outputs(self.output)
 
@@ -134,10 +131,10 @@ class ActionTest(unittest.TestCase):
                          ["POST", "GET", "GET", "GET", "GET"])
         headers = {key.lower(): value for key, value in self.server.requests[0][2].items()}
         self.assertEqual(headers["idempotency-key"], IDEMPOTENCY)
-        self.assertEqual(headers["x-provider-key"], PROVIDER_KEY)
+        self.assertFalse(any(key.startswith(("x-provider", "x-byok")) for key in headers))
         self.assertEqual(json.loads(self.server.requests[0][3])["global_context"], "Private context")
         for _, _, headers, _ in self.server.requests[1:]:
-            self.assertFalse(any(key.lower().startswith("x-provider") for key in headers))
+            self.assertFalse(any(key.lower().startswith(("x-provider", "x-byok")) for key in headers))
         visible = process.stdout + process.stderr + self.summary.read_text() + self.output.read_text()
         for secret in (TOKEN, PROVIDER_KEY, "Private task contents", "Private context", "private output"):
             self.assertNotIn(secret, visible)
@@ -251,13 +248,19 @@ class ActionTest(unittest.TestCase):
         assert self.server is not None
         self.assertEqual(self.server.requests, [])
 
-    def test_outside_context_and_partial_provider_are_rejected(self) -> None:
+    def test_outside_context_and_byok_inputs_are_rejected_fail_closed(self) -> None:
         self.start([])
         process, _ = self.run_action(AO_CONTEXT_FILE="../outside")
         self.assertNotEqual(process.returncode, 0)
         self.output.write_text("")
-        process, _ = self.run_action(AO_PROVIDER_KEY="")
+        process, _ = self.run_action(
+            AO_PROVIDER="openai",
+            AO_PROVIDER_MODEL="gpt-4o",
+            AO_PROVIDER_KEY=PROVIDER_KEY,
+        )
         self.assertNotEqual(process.returncode, 0)
+        self.assertIn("byok_removed", process.stderr)
+        self.assertNotIn(PROVIDER_KEY, process.stdout + process.stderr)
         assert self.server is not None
         self.assertEqual(self.server.requests, [])
 
