@@ -378,6 +378,8 @@ def _run_git(workspace: Path, args: list[str]) -> subprocess.CompletedProcess[st
         cwd=workspace,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=DEFAULT_GIT_TIMEOUT_SECONDS,
         shell=False,
         check=False,
@@ -913,7 +915,14 @@ def run_check_command(
     if "`" in stripped or "$(" in stripped or "\n" in stripped or "\r" in stripped:
         raise ValueError("check-command cannot include shell substitution or newlines.")
     try:
-        argv = shlex.split(stripped)
+        if os.name == "nt":
+            raw_argv = shlex.split(stripped, posix=False)
+            argv = [
+                tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in {'"', "'"} else tok
+                for tok in raw_argv
+            ]
+        else:
+            argv = shlex.split(stripped)
     except ValueError as exc:
         raise ValueError("check-command has invalid shell quoting.") from exc
     if not argv or any(token in UNSAFE_SHELL_TOKENS for token in argv):

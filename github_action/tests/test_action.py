@@ -51,7 +51,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def outputs(path: Path) -> dict[str, str]:
-    lines = path.read_text().splitlines()
+    lines = path.read_text(encoding="utf-8").splitlines()
     result: dict[str, str] = {}
     while lines:
         key, delimiter = lines.pop(0).split("<<", 1)
@@ -98,7 +98,13 @@ class ActionTest(unittest.TestCase):
         })
         env.update(changes)
         process = subprocess.run(
-            [sys.executable, "-I", "-B", str(ACTION)], env=env, capture_output=True, text=True, timeout=10
+            [sys.executable, "-I", "-B", str(ACTION)],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
         )
         return process, outputs(self.output)
 
@@ -124,7 +130,7 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(result["verification-status"], "PASSED")
         self.assertEqual(result["idempotency-key"], IDEMPOTENCY)
         self.assertEqual(len(result["report-sha256"]), 64)
-        self.assertEqual(json.loads((self.root / "report.json").read_text())["io"]["output"],
+        self.assertEqual(json.loads((self.root / "report.json").read_text(encoding="utf-8"))["io"]["output"],
                          "private output")
         assert self.server is not None
         self.assertEqual([request[0] for request in self.server.requests],
@@ -135,7 +141,12 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(json.loads(self.server.requests[0][3])["global_context"], "Private context")
         for _, _, headers, _ in self.server.requests[1:]:
             self.assertFalse(any(key.lower().startswith(("x-provider", "x-byok")) for key in headers))
-        visible = process.stdout + process.stderr + self.summary.read_text() + self.output.read_text()
+        visible = (
+            process.stdout
+            + process.stderr
+            + self.summary.read_text(encoding="utf-8")
+            + self.output.read_text(encoding="utf-8")
+        )
         for secret in (TOKEN, PROVIDER_KEY, "Private task contents", "Private context", "private output"):
             self.assertNotIn(secret, visible)
 
@@ -175,7 +186,7 @@ class ActionTest(unittest.TestCase):
         assert self.server is not None
         self.assertEqual(len(self.server.requests), 1)
         for secret in (TOKEN, PROVIDER_KEY):
-            self.assertNotIn(secret, process.stdout + process.stderr + self.summary.read_text())
+            self.assertNotIn(secret, process.stdout + process.stderr + self.summary.read_text(encoding="utf-8"))
 
     def test_mismatched_run_fails_closed(self) -> None:
         self.start([(201, {"run_id": "r1", "status": "QUEUED"}),
@@ -269,7 +280,7 @@ class ActionTest(unittest.TestCase):
         process, result = self.run_action()
         self.assertNotEqual(process.returncode, 0)
         self.assertNotIn("run-id", result)
-        self.assertNotIn("injected", process.stdout + process.stderr + self.output.read_text())
+        self.assertNotIn("injected", process.stdout + process.stderr + self.output.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

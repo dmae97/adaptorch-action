@@ -56,8 +56,14 @@ SECRET_PATTERNS = {
 # local verdict/tampering heuristics from ever shipping in the public Action repo.
 FORBIDDEN_IP_PATTERNS = {
     "engine internal symbol": re.compile(
-        r"\b(?:pareto_raw_weight|cek_secret_margin|pesco_rsi|aeg_te|vault/|"
-        r"evaluate_execution_receipt|attestation_signer|DEFAULT_LOCAL_ATTESTATION_KEY)\b",
+        r"\b(?:pareto_raw_weight|cek_secret_margin|pesco_rsi|pesco_scm|aeg_te|vault/|"
+        r"evaluate_execution_receipt|attestation_signer|DEFAULT_LOCAL_ATTESTATION_KEY|"
+        r"scm_core|scm_pesco|scm_curriculum|scm_meta|scm_verify|scm_causal|scm_experience|"
+        r"scm_runtime_bridge|scm\s+agi|classiccore|cc_core|cc_replay|lean4export|"
+        r"classicmate[- ]h1|h1-rs|Horn\.lean|ClassicCoreHorn|classiccore_bridge|"
+        r"everlink1?|betting_cs|saffron_alpha|conformal_gate|verification_posterior|"
+        r"selective_risk|switch_dr|empirical_bernstein|cse_ncmh|vera_engine|"
+        r"AdaptOrchSelfInvariants|AdaptOrchActionSelfInvariants)\b",
         re.IGNORECASE,
     ),
     "local tampering heuristic": re.compile(

@@ -199,6 +199,7 @@ runs:
     - id: run
       shell: bash
       env:
+        PYTHONUTF8: '1'
         ADAPTORCH_ACTION_PATH: ${{ github.action_path }}
         AO_API_KEY: ${{ inputs.api-key }}
         AO_CHECK_COMMAND: ${{ inputs.check-command }}

@@ -10,10 +10,11 @@ permissions:
 
 jobs:
   action:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: ['3.11', '3.12']
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -23,9 +24,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Check public distribution, anti-reversing, and Zero-BYOK boundary
-        run: python3 -B scripts/check_public_boundary.py
+        shell: bash
+        run: python -B scripts/check_public_boundary.py
       - name: Run action, git-diff, SARIF, receipt, and client unit tests
-        run: python3 -B -m unittest discover -s github_action/tests -v
+        shell: bash
+        env:
+          PYTHONUTF8: '1'
+        run: python -B -m unittest discover -s github_action/tests -v
       - id: pr_guard
         name: Run keyless local PESCO-LITE PR Guard with SARIF and Zero-Source receipt
         uses: ./
@@ -60,10 +65,14 @@ jobs:
         name: Start loopback control-plane fixture (Zero-BYOK)
         shell: bash
         run: |
-          python3 -B github_action/tests/mock_server.py "$RUNNER_TEMP/adaptorch-address" > "$RUNNER_TEMP/adaptorch-fixture.log" 2>&1 &
+          ADDR_FILE="$RUNNER_TEMP/adaptorch-address"
+          LOG_FILE="$RUNNER_TEMP/adaptorch-fixture.log"
+          PID_FILE="$RUNNER_TEMP/adaptorch-fixture.pid"
+          python -B github_action/tests/mock_server.py "$ADDR_FILE" </dev/null >"$LOG_FILE" 2>&1 &
+          echo $! > "$PID_FILE"
           for attempt in {1..50}; do
-            if [[ -s "$RUNNER_TEMP/adaptorch-address" ]]; then
-              echo "api-url=$(cat "$RUNNER_TEMP/adaptorch-address")" >> "$GITHUB_OUTPUT"
+            if [[ -s "$ADDR_FILE" ]]; then
+              echo "api-url=$(tr -d '\r\n' < "$ADDR_FILE")" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             sleep 0.1
@@ -108,3 +117,10 @@ jobs:
           [[ "${#DIFF_SHA}" -eq 64 ]]
           [[ "$DIFF_FILES" -ge 0 ]]
           [[ "$VERIFICATION" == "PASSED" ]]
+      - name: Stop loopback fixture
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/adaptorch-fixture.pid" ]]; then
+            kill "$(cat "$RUNNER_TEMP/adaptorch-fixture.pid")" 2>/dev/null || true
+          fi
