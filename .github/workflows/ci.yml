@@ -16,22 +16,24 @@ jobs:
       matrix:
         python-version: ['3.11', '3.12']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Check public distribution and anti-reversing boundary
-        run: python3 scripts/check_public_boundary.py
-      - name: Run action and git-diff integration tests
-        run: python3 -m unittest discover -s github_action/tests -v
+      - name: Check public distribution, anti-reversing, and Zero-BYOK boundary
+        run: python3 -B scripts/check_public_boundary.py
+      - name: Run action, git-diff, SARIF, receipt, and client unit tests
+        run: python3 -B -m unittest discover -s github_action/tests -v
       - id: pr_guard
-        name: Run keyless local PESCO-LITE PR Guard mode (no API key)
+        name: Run keyless local PESCO-LITE PR Guard with SARIF and Zero-Source receipt
         uses: ./
         with:
           comment-on-pr: 'false'
-      - name: Check keyless PESCO-LITE outputs
+          sarif-file: ci-adaptorch.sarif
+          receipt-file: ci-adaptorch-receipt.json
+      - name: Check keyless PESCO-LITE, SARIF, and receipt outputs
         shell: bash
         env:
           PR_STATUS: ${{ steps.pr_guard.outputs.status }}
@@ -40,6 +42,9 @@ jobs:
           PESCO_MODE: ${{ steps.pr_guard.outputs.pesco-mode }}
           PESCO_TOPOLOGY: ${{ steps.pr_guard.outputs.pesco-topology }}
           PESCO_RISK: ${{ steps.pr_guard.outputs.pesco-risk }}
+          SARIF_SHA: ${{ steps.pr_guard.outputs.sarif-sha256 }}
+          RECEIPT_SHA: ${{ steps.pr_guard.outputs.receipt-sha256 }}
+          PLAN_JSON: ${{ steps.pr_guard.outputs.pesco-plan-json }}
         run: |
           [[ "$PR_STATUS" == "SUCCEEDED" ]]
           [[ -n "$PR_SIZE" ]]
@@ -47,11 +52,15 @@ jobs:
           [[ "$PESCO_MODE" == "local-lite" ]]
           [[ -n "$PESCO_TOPOLOGY" ]]
           [[ -n "$PESCO_RISK" ]]
+          [[ "${#SARIF_SHA}" -eq 64 ]]
+          [[ "${#RECEIPT_SHA}" -eq 64 ]]
+          [[ -n "$PLAN_JSON" ]]
+          rm -f ci-adaptorch.sarif ci-adaptorch-receipt.json
       - id: fixture
-        name: Start loopback control-plane fixture
+        name: Start loopback control-plane fixture (Zero-BYOK)
         shell: bash
         run: |
-          python3 github_action/tests/mock_server.py "$RUNNER_TEMP/adaptorch-address" > "$RUNNER_TEMP/adaptorch-fixture.log" 2>&1 &
+          python3 -B github_action/tests/mock_server.py "$RUNNER_TEMP/adaptorch-address" > "$RUNNER_TEMP/adaptorch-fixture.log" 2>&1 &
           for attempt in {1..50}; do
             if [[ -s "$RUNNER_TEMP/adaptorch-address" ]]; then
               echo "api-url=$(cat "$RUNNER_TEMP/adaptorch-address")" >> "$GITHUB_OUTPUT"
@@ -61,14 +70,11 @@ jobs:
           done
           exit 1
       - id: adaptorch
-        name: Run the composite action with prompt against the fixture
+        name: Run the composite action with prompt against the Zero-BYOK fixture
         uses: ./
         with:
           api-url: ${{ steps.fixture.outputs.api-url }}
           api-key: ado_mock_key
-          provider: openai
-          provider-model: mock-model
-          provider-api-key: mock_provider_key
           prompt: Test the Action.
           verification: required
           comment-on-pr: 'false'
@@ -83,14 +89,11 @@ jobs:
           [[ "$RUN_STATUS" == "SUCCEEDED" ]]
           [[ "$VERIFICATION" == "PASSED" ]]
       - id: adaptorch_diff
-        name: Run the composite action with opt-in git diff against the fixture
+        name: Run the composite action with opt-in git diff against the Zero-BYOK fixture
         uses: ./
         with:
           api-url: ${{ steps.fixture.outputs.api-url }}
           api-key: ado_mock_key
-          provider: openai
-          provider-model: mock-model
-          provider-api-key: mock_provider_key
           prompt: Test the Action.
           include-git-diff: 'true'
           verification: required

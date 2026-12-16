@@ -22,13 +22,34 @@ DEFAULT_DIFF_MAX_BYTES = 12_288
 MIN_DIFF_MAX_BYTES = 1_024
 MAX_DIFF_MAX_BYTES = 524_288
 MAX_RAW_DIFF_BYTES = 4 * 1024 * 1024
+MAX_CHECK_OUTPUT_BYTES = 16 * 1024 * 1024
 DEFAULT_GIT_TIMEOUT_SECONDS = 30
 DEFAULT_CHECK_TIMEOUT_SECONDS = 300
+
+GIT_SAFE_CONFIG_ARGS: tuple[str, ...] = (
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "core.fsmonitor=false",
+    "--no-pager",
+)
 
 GIT_REF_RE = re.compile(r"^[A-Za-z0-9_./~^][A-Za-z0-9_./~^-]{0,127}\Z")
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 UNSAFE_SHELL_TOKENS = {";", "&&", "||", "|", ">", ">>", "<", "&"}
+
+STRIPPED_CHECK_ENV_EXACT = frozenset({
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "ACTIONS_CACHE_SERVICE_V2",
+})
 
 GENERIC_TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:tests?|__tests__|specs?)/|"
@@ -36,6 +57,63 @@ GENERIC_TEST_PATH_RE = re.compile(
     r"(?:_test|\.(?:test|spec))\.[A-Za-z0-9]+$",
     re.IGNORECASE,
 )
+
+DOCS_META_BASENAMES: frozenset[str] = frozenset({
+    "readme",
+    "readme.md",
+    "readme.rst",
+    "readme.txt",
+    "changelog",
+    "changelog.md",
+    "license",
+    "license.md",
+    "license.txt",
+    "notice",
+    "contributing.md",
+    "security.md",
+    "codeowners",
+    ".gitignore",
+    ".gitattributes",
+    ".editorconfig",
+})
+
+DOCS_META_SUFFIXES: frozenset[str] = frozenset({
+    ".md",
+    ".mdx",
+    ".rst",
+    ".txt",
+    ".adoc",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+})
+
+CI_WORKFLOW_PATH_RE = re.compile(
+    r"(?:^|/)\.github/workflows/[^/]+\.ya?ml$|"
+    r"(?:^|/)action\.ya?ml$|"
+    r"(?:^|/)\.gitlab-ci\.ya?ml$|"
+    r"(?:^|/)\.circleci/config\.ya?ml$|"
+    r"(?:^|/)Jenkinsfile$",
+    re.IGNORECASE,
+)
+
+GENERATED_PATH_RE = re.compile(
+    r"(?:\.min\.(?:js|css)|\.map|\.pb\.go|_pb2\.py|\.snap)$",
+    re.IGNORECASE,
+)
+
+SAFE_ENV_TEMPLATE_NAMES: frozenset[str] = frozenset({
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    ".env.schema",
+    ".env.defaults",
+})
 
 SENSITIVE_BASENAME_GLOBS: tuple[str, ...] = (
     ".env",
@@ -46,13 +124,25 @@ SENSITIVE_BASENAME_GLOBS: tuple[str, ...] = (
     "*.pfx",
     "*.jks",
     "*.keystore",
-    "*id_rsa*",
-    "*id_ed25519*",
-    "*credentials*",
-    "*secret*",
+    "id_rsa",
+    "id_rsa.*",
+    "id_ed25519",
+    "id_ed25519.*",
     ".npmrc",
     ".pypirc",
     ".netrc",
+    "credentials.json",
+    "service-account*.json",
+    "*secrets*.yml",
+    "*secrets*.yaml",
+    "*secrets*.json",
+    "*secrets*.toml",
+    "*secrets*.ini",
+    "*credentials*.yml",
+    "*credentials*.yaml",
+    "*credentials*.json",
+    "*credentials*.toml",
+    "*credentials*.ini",
 )
 
 LOCKFILE_BASENAMES: frozenset[str] = frozenset({
@@ -67,22 +157,43 @@ LOCKFILE_BASENAMES: frozenset[str] = frozenset({
     "go.sum",
 })
 
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE " + r"KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE " + r"KEY-----")
+
 CREDENTIAL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("private-key-header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("api-key-sk", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
-    ("github-token", re.compile(r"\b(?:ghp|gho|ghs|ghu|github_pat)_[A-Za-z0-9_]{20,}\b")),
+    ("private-key-header", _PEM_BEGIN_RE),
+    ("api-key-sk", re.compile(r"\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b")),
+    ("github-token", re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}\b")),
     ("adaptorch-token", re.compile(r"\bado_(?:live|prod)_[A-Za-z0-9_-]{12,}\b")),
-    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35,}\b")),
+    ("slack-token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b")),
+    ("stripe-key", re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b")),
+    ("groq-api-key", re.compile(r"\bgsk_[0-9A-Za-z]{24,}\b")),
+    ("hf-token", re.compile(r"\bhf_[0-9A-Za-z]{24,}\b")),
+    ("npm-token", re.compile(r"\bnpm_[0-9A-Za-z]{24,}\b")),
+    ("pypi-token", re.compile(r"\bpypi-[0-9A-Za-z_-]{24,}\b")),
+    ("gitlab-token", re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b")),
+    (
+        "db-uri-password",
+        re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:[^@\s]{8,}@"),
+    ),
 )
 
 REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-    ),
-    re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\b(?:ghp|gho|ghs|ghu|github_pat)_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bado_(?:live|prod|test|mock)?_?[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35,}\b"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b"),
+    re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b"),
+    re.compile(r"\bgsk_[0-9A-Za-z]{24,}\b"),
+    re.compile(r"\bhf_[0-9A-Za-z]{24,}\b"),
+    re.compile(r"\bnpm_[0-9A-Za-z]{24,}\b"),
+    re.compile(r"\bpypi-[0-9A-Za-z_-]{24,}\b"),
+    re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b"),
+    re.compile(r"(\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:)[^@\s]{8,}(@)"),
     re.compile(r"(?i)(\bAuthorization\s*:\s*Bearer\s+)[^\s\"']+"),
     re.compile(r"(?i)(\b(?:api[_-]?key|secret|token|password)\s*[=:]\s*[\"']?)[^\s\"']{12,}"),
 )
@@ -99,12 +210,14 @@ class SecretAlert:
 
 @dataclass(frozen=True, slots=True)
 class FileStat:
-    """Per-file line count summary from unified diff."""
+    """Per-file line count and structural role summary from git diff."""
 
     path: str
     additions: int
     deletions: int
     is_test: bool
+    role: str = "source"
+    is_binary: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +241,17 @@ class GitDiffBundle:
     top_files: tuple[FileStat, ...]
     sensitive_files: tuple[str, ...]
     secret_alerts: tuple[SecretAlert, ...]
+    all_files: tuple[FileStat, ...] = ()
+    docs_files: int = 0
+    ci_files: int = 0
+    binary_files: int = 0
+    submodule_files: int = 0
+    lockfiles_changed: int = 0
+    total_secret_alerts: int = 0
+    raw_truncated: bool = False
+    shallow_clone: bool = False
+    test_net_deletions: int = 0
+    ci_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,33 +294,87 @@ def parse_pathspecs(raw: str, *, field_name: str) -> tuple[str, ...]:
     return tuple(validated)
 
 
+def _unquote_git_path(raw: str) -> str:
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        inner = text[1:-1]
+        out = bytearray()
+        idx = 0
+        while idx < len(inner):
+            ch = inner[idx]
+            if ch == "\\" and idx + 1 < len(inner):
+                nxt = inner[idx + 1]
+                if nxt in "01234567" and idx + 3 < len(inner):
+                    octal = inner[idx + 1 : idx + 4]
+                    if all(c in "01234567" for c in octal):
+                        out.append(int(octal, 8))
+                        idx += 4
+                        continue
+                esc_map = {"n": 10, "r": 13, "t": 9, "\\": 92, '"': 34}
+                if nxt in esc_map:
+                    out.append(esc_map[nxt])
+                    idx += 2
+                    continue
+            out.extend(ch.encode("utf-8"))
+            idx += 1
+        return out.decode("utf-8", errors="replace")
+    return text
+
+
 def _normalize_rel_path(raw: str) -> str:
-    normalized = raw.strip()
+    normalized = _unquote_git_path(raw)
+    if normalized.startswith(("a/", "b/")):
+        normalized = normalized[2:]
     while normalized.startswith("./"):
         normalized = normalized[2:]
     return normalized.lstrip("/")
 
 
-def _is_sensitive_or_lockfile(rel_path: str, extra_excludes: tuple[str, ...]) -> tuple[bool, bool]:
-    """Return (should_exclude, is_sensitive)."""
+def _is_sensitive_or_lockfile(rel_path: str, extra_excludes: tuple[str, ...]) -> tuple[bool, bool, bool]:
+    """Return (should_exclude, is_sensitive, is_lockfile)."""
     normalized = _normalize_rel_path(rel_path)
     name = Path(normalized).name
     lower_name = name.lower()
     lower_path = normalized.lower()
-    for pattern in SENSITIVE_BASENAME_GLOBS:
-        if fnmatch.fnmatch(lower_name, pattern) or fnmatch.fnmatch(lower_path, pattern):
-            return True, True
+    if lower_name not in SAFE_ENV_TEMPLATE_NAMES:
+        for pattern in SENSITIVE_BASENAME_GLOBS:
+            if fnmatch.fnmatch(lower_name, pattern) or fnmatch.fnmatch(lower_path, pattern):
+                return True, True, False
     if name in LOCKFILE_BASENAMES:
-        return True, False
+        return True, False, True
     for pattern in extra_excludes:
         if fnmatch.fnmatch(normalized, pattern) or fnmatch.fnmatch(name, pattern):
-            return True, False
-    return False, False
+            return True, False, False
+    return False, False, False
+
+
+def _classify_file_role(rel_path: str, *, is_binary: bool = False, is_submodule: bool = False) -> str:
+    if is_submodule:
+        return "submodule"
+    if is_binary:
+        return "binary"
+    normalized = _normalize_rel_path(rel_path)
+    if CI_WORKFLOW_PATH_RE.search(normalized):
+        return "ci"
+    if GENERIC_TEST_PATH_RE.search(normalized):
+        return "test"
+    p = Path(normalized)
+    lower_name = p.name.lower()
+    lower_parts = tuple(part.lower() for part in p.parts)
+    if (
+        lower_name in DOCS_META_BASENAMES
+        or p.suffix.lower() in DOCS_META_SUFFIXES
+        or (len(lower_parts) >= 2 and lower_parts[0] in {"docs", "doc"})
+    ):
+        return "docs"
+    if GENERATED_PATH_RE.search(normalized):
+        return "generated"
+    return "source"
 
 
 def _run_git(workspace: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", *args],
+        ["git", *GIT_SAFE_CONFIG_ARGS, *args],
         cwd=workspace,
         capture_output=True,
         text=True,
@@ -204,6 +382,27 @@ def _run_git(workspace: Path, args: list[str]) -> subprocess.CompletedProcess[st
         shell=False,
         check=False,
     )
+
+
+def _run_git_bytes(workspace: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *GIT_SAFE_CONFIG_ARGS, *args],
+        cwd=workspace,
+        capture_output=True,
+        timeout=DEFAULT_GIT_TIMEOUT_SECONDS,
+        shell=False,
+        check=False,
+    )
+
+
+def _ref_exists(workspace: Path, ref: str) -> bool:
+    proc = _run_git(workspace, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
+    return proc.returncode == 0
+
+
+def _is_shallow_repo(workspace: Path) -> bool:
+    proc = _run_git(workspace, ["rev-parse", "--is-shallow-repository"])
+    return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
 
 
 def _event_base_sha() -> str:
@@ -229,62 +428,106 @@ def _event_base_sha() -> str:
     return ""
 
 
-def _resolve_raw_diff(
+def _resolve_diff_range(
     workspace: Path,
     *,
     base_ref: str,
-    include_paths: tuple[str, ...],
-) -> tuple[str, str]:
-    """Return (resolved_base_label, raw_unified_diff)."""
-    common_flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--unified=3"]
-    tail = ["--", *include_paths] if include_paths else ["--"]
-
+) -> tuple[str, list[str], bool]:
+    """Return (resolved_base_label, range_args_or_empty_for_show, is_shallow_fallback)."""
     if base_ref:
         safe_ref = validate_git_ref(base_ref)
-        for range_args in ([f"{safe_ref}...HEAD"], [safe_ref, "HEAD"]):
-            proc = _run_git(workspace, ["diff", *common_flags, *range_args, *tail])
-            if proc.returncode == 0:
-                return safe_ref, proc.stdout[:MAX_RAW_DIFF_BYTES]
-        raise ValueError(
-            "Could not resolve diff-base-ref in git history; "
-            "ensure actions/checkout uses fetch-depth: 0."
-        )
+        if not _ref_exists(workspace, safe_ref):
+            raise ValueError(
+                "Could not resolve diff-base-ref in git history; "
+                "ensure actions/checkout uses fetch-depth: 0."
+            )
+        mb = _run_git(workspace, ["merge-base", safe_ref, "HEAD"])
+        if mb.returncode == 0 and mb.stdout.strip():
+            return safe_ref, [f"{safe_ref}...HEAD"], False
+        return safe_ref, [safe_ref, "HEAD"], False
 
-    candidates: list[tuple[str, list[str]]] = []
+    candidates: list[tuple[str, str]] = []
     gh_base = os.environ.get("GITHUB_BASE_REF", "").strip()
     if gh_base:
         try:
             safe_gh_base = validate_git_ref(gh_base)
-            candidates.append((
-                f"origin/{safe_gh_base}",
-                ["diff", *common_flags, f"origin/{safe_gh_base}...HEAD", *tail],
-            ))
-            candidates.append((
-                safe_gh_base,
-                ["diff", *common_flags, f"{safe_gh_base}...HEAD", *tail],
-            ))
-            candidates.append((
-                f"origin/{safe_gh_base}",
-                ["diff", *common_flags, f"origin/{safe_gh_base}", "HEAD", *tail],
-            ))
+            candidates.append((f"origin/{safe_gh_base}", f"origin/{safe_gh_base}"))
+            candidates.append((safe_gh_base, safe_gh_base))
         except ValueError:
             pass
 
     event_sha = _event_base_sha()
     if event_sha:
-        candidates.append((event_sha[:12], ["diff", *common_flags, f"{event_sha}...HEAD", *tail]))
-        candidates.append((event_sha[:12], ["diff", *common_flags, event_sha, "HEAD", *tail]))
+        candidates.append((event_sha[:12], event_sha))
 
-    candidates.append(("HEAD~1", ["diff", *common_flags, "HEAD~1...HEAD", *tail]))
-    candidates.append(("HEAD", ["show", "--format=", *common_flags, "HEAD", *tail]))
-    candidates.append(("HEAD", ["diff", *common_flags, "HEAD", *tail]))
+    candidates.append(("HEAD~1", "HEAD~1"))
 
-    for label, cmd in candidates:
-        proc = _run_git(workspace, cmd)
-        if proc.returncode == 0 and (proc.stdout.strip() or label == "HEAD"):
-            return label, proc.stdout[:MAX_RAW_DIFF_BYTES]
+    for label, ref in candidates:
+        if _ref_exists(workspace, ref):
+            mb = _run_git(workspace, ["merge-base", ref, "HEAD"])
+            if mb.returncode == 0 and mb.stdout.strip():
+                return label, [f"{ref}...HEAD"], False
+            return label, [ref, "HEAD"], False
 
+    shallow = _is_shallow_repo(workspace)
+    if _ref_exists(workspace, "HEAD"):
+        return "HEAD", [], shallow
     raise ValueError("Could not read git diff from workspace; check actions/checkout step.")
+
+
+def _collect_numstat(
+    workspace: Path,
+    *,
+    range_args: list[str],
+    include_paths: tuple[str, ...],
+) -> list[tuple[str, int, int, bool]]:
+    """Return [(path, additions, deletions, is_binary)] covering 100% of changed files."""
+    tail = ["--", *include_paths] if include_paths else ["--"]
+    if range_args:
+        args = ["diff", "--numstat", "-z", "--no-renames", *range_args, *tail]
+    else:
+        args = ["show", "--format=", "--numstat", "-z", "--no-renames", "HEAD", *tail]
+    proc = _run_git_bytes(workspace, args)
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    out: list[tuple[str, int, int, bool]] = []
+    for token in proc.stdout.split(b"\x00"):
+        if not token:
+            continue
+        parts = token.split(b"\t", 2)
+        if len(parts) != 3:
+            continue
+        add_b, del_b, path_b = parts
+        rel = _normalize_rel_path(path_b.decode("utf-8", errors="replace"))
+        if not rel:
+            continue
+        is_bin = add_b == b"-" or del_b == b"-"
+        add_n = 0 if is_bin else int(add_b)
+        del_n = 0 if is_bin else int(del_b)
+        out.append((rel, add_n, del_n, is_bin))
+    return out
+
+
+def _resolve_raw_diff(
+    workspace: Path,
+    *,
+    range_args: list[str],
+    include_paths: tuple[str, ...],
+) -> tuple[str, bool]:
+    """Return (raw_unified_diff_bounded, raw_truncated)."""
+    common_flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--unified=3"]
+    tail = ["--", *include_paths] if include_paths else ["--"]
+    if range_args:
+        cmd = ["diff", *common_flags, *range_args, *tail]
+    else:
+        cmd = ["show", "--format=", *common_flags, "HEAD", *tail]
+    proc = _run_git_bytes(workspace, cmd)
+    if proc.returncode != 0:
+        raise ValueError("Could not read git diff from workspace; check actions/checkout step.")
+    raw_bytes = proc.stdout
+    raw_truncated = len(raw_bytes) > MAX_RAW_DIFF_BYTES
+    bounded = raw_bytes[:MAX_RAW_DIFF_BYTES].decode("utf-8", errors="replace")
+    return bounded, raw_truncated
 
 
 def _pr_size_label(total_lines: int) -> str:
@@ -299,62 +542,132 @@ def _pr_size_label(total_lines: int) -> str:
     return "XL"
 
 
+def _extract_diff_git_fallback_path(header_line: str) -> str:
+    rest = header_line[len("diff --git ") :]
+    # Fast path for standard unquoted "a/<path> b/<path>" including spaces in path.
+    if rest.startswith("a/") and " b/" in rest:
+        _, _, b_part = rest.rpartition(" b/")
+        if b_part:
+            return _normalize_rel_path("b/" + b_part)
+    try:
+        tokens = shlex.split(rest)
+    except ValueError:
+        tokens = rest.split(" ")
+    if len(tokens) >= 2:
+        return _normalize_rel_path(tokens[-1])
+    return ""
+
+
 def _analyze_and_filter_diff(
     raw_diff: str,
     extra_excludes: tuple[str, ...],
-) -> tuple[str, list[FileStat], list[str], list[SecretAlert]]:
-    """Filter sensitive/excluded files and collect generic per-file line counts & secret alerts."""
+    numstat_entries: list[tuple[str, int, int, bool]],
+) -> tuple[str, list[FileStat], list[str], list[SecretAlert], int, int]:
+    """Filter sensitive/excluded files and collect per-file line counts & secret alerts.
+
+    Returns (kept_diff, file_stats, sensitive_files, secret_alerts, lockfiles_changed, submodule_count).
+    """
     kept_chunks: list[str] = []
-    file_stats: list[FileStat] = []
-    sensitive_files: list[str] = []
+    parsed_stats: dict[str, FileStat] = {}
+    sensitive_seen: dict[str, None] = {}
+    lockfiles_seen: set[str] = set()
     secret_alerts: list[SecretAlert] = []
+    submodule_paths: set[str] = set()
 
     current_lines: list[str] = []
     current_path = ""
+    current_a_path = ""
     current_add = 0
     current_del = 0
     current_line_no = 0
+    current_is_binary = False
+    current_is_submodule = False
+    current_pending_alerts: list[tuple[int, str]] = []
+
+    def record_sensitive(path: str) -> None:
+        if path and path not in sensitive_seen:
+            sensitive_seen[path] = None
+            secret_alerts.append(SecretAlert(file=path, line=1, rule="sensitive-file-modified"))
 
     def flush() -> None:
         if not current_lines:
             return
-        exclude, sensitive = _is_sensitive_or_lockfile(current_path, extra_excludes)
+        effective_path = current_path or current_a_path
+        exclude, sensitive, is_lock = _is_sensitive_or_lockfile(effective_path, extra_excludes)
+        if not sensitive and current_a_path and current_a_path != effective_path:
+            _, a_sens, _ = _is_sensitive_or_lockfile(current_a_path, extra_excludes)
+            if a_sens:
+                record_sensitive(current_a_path)
+                exclude = True
+                sensitive = True
+        if is_lock and effective_path:
+            lockfiles_seen.add(effective_path)
+        if current_is_submodule and effective_path:
+            submodule_paths.add(effective_path)
+        if sensitive:
+            record_sensitive(effective_path)
+        else:
+            # Always record added-line credential alerts even for excluded/lockfile hunks!
+            for ln_no, rule_name in current_pending_alerts:
+                if effective_path:
+                    secret_alerts.append(SecretAlert(file=effective_path, line=ln_no, rule=rule_name))
         if exclude:
-            if sensitive and current_path:
-                sensitive_files.append(current_path)
-                secret_alerts.append(
-                    SecretAlert(file=current_path, line=1, rule="sensitive-file-modified")
-                )
             return
         kept_chunks.append("\n".join(current_lines))
-        if current_path:
-            file_stats.append(
-                FileStat(
-                    path=current_path,
-                    additions=current_add,
-                    deletions=current_del,
-                    is_test=bool(GENERIC_TEST_PATH_RE.search(current_path)),
-                )
+        if effective_path:
+            role = _classify_file_role(
+                effective_path,
+                is_binary=current_is_binary,
+                is_submodule=current_is_submodule,
+            )
+            parsed_stats[effective_path] = FileStat(
+                path=effective_path,
+                additions=current_add,
+                deletions=current_del,
+                is_test=(role == "test"),
+                role=role,
+                is_binary=current_is_binary,
             )
 
     for line in raw_diff.splitlines():
         if line.startswith("diff --git "):
             flush()
             current_lines = [line]
-            parts = line.split(" ")
-            raw_b = parts[3] if len(parts) >= 4 else ""
-            current_path = _normalize_rel_path(raw_b.removeprefix("b/"))
+            current_path = _extract_diff_git_fallback_path(line)
+            current_a_path = ""
             current_add = 0
             current_del = 0
             current_line_no = 0
+            current_is_binary = False
+            current_is_submodule = False
+            current_pending_alerts = []
             continue
         if not current_lines:
             continue
         current_lines.append(line)
+        if line.startswith("--- "):
+            src = line[4:].strip()
+            if src != "/dev/null":
+                current_a_path = _normalize_rel_path(src)
+            continue
         if line.startswith("+++ "):
             target = line[4:].strip()
-            if target != "/dev/null" and not current_path:
-                current_path = _normalize_rel_path(target.removeprefix("b/"))
+            if target != "/dev/null":
+                current_path = _normalize_rel_path(target)
+            elif current_a_path:
+                current_path = current_a_path
+            continue
+        if line.startswith("rename to "):
+            current_path = _normalize_rel_path(line[len("rename to ") :])
+            continue
+        if line.startswith("rename from "):
+            current_a_path = _normalize_rel_path(line[len("rename from ") :])
+            continue
+        if line.startswith("Binary files ") or line == "GIT binary patch":
+            current_is_binary = True
+            continue
+        if line.startswith("+Subproject commit ") or line.startswith("-Subproject commit "):
+            current_is_submodule = True
             continue
         hunk = HUNK_RE.match(line)
         if hunk:
@@ -363,18 +676,10 @@ def _analyze_and_filter_diff(
         if line.startswith("+") and not line.startswith("+++"):
             current_add += 1
             added_text = line[1:]
-            exclude, _ = _is_sensitive_or_lockfile(current_path, extra_excludes)
-            if not exclude and current_path:
-                for rule_name, pattern in CREDENTIAL_RULES:
-                    if pattern.search(added_text):
-                        secret_alerts.append(
-                            SecretAlert(
-                                file=current_path,
-                                line=max(1, current_line_no),
-                                rule=rule_name,
-                            )
-                        )
-                        break
+            for rule_name, pattern in CREDENTIAL_RULES:
+                if pattern.search(added_text):
+                    current_pending_alerts.append((max(1, current_line_no), rule_name))
+                    break
             current_line_no += 1
         elif line.startswith("-") and not line.startswith("---"):
             current_del += 1
@@ -382,16 +687,72 @@ def _analyze_and_filter_diff(
             current_line_no += 1
 
     flush()
-    return "\n".join(kept_chunks), file_stats, sensitive_files, secret_alerts
+
+    # Reconcile against 100% full-repo numstat so files beyond MAX_RAW_DIFF_BYTES are never dropped!
+    for rel, add_n, del_n, is_bin in numstat_entries:
+        exclude, sensitive, is_lock = _is_sensitive_or_lockfile(rel, extra_excludes)
+        if is_lock:
+            lockfiles_seen.add(rel)
+        if sensitive:
+            record_sensitive(rel)
+            continue
+        if exclude:
+            continue
+        if rel not in parsed_stats:
+            role = _classify_file_role(rel, is_binary=is_bin, is_submodule=(rel in submodule_paths))
+            parsed_stats[rel] = FileStat(
+                path=rel,
+                additions=add_n,
+                deletions=del_n,
+                is_test=(role == "test"),
+                role=role,
+                is_binary=is_bin,
+            )
+
+    file_stats = list(parsed_stats.values())
+    return (
+        "\n".join(kept_chunks),
+        file_stats,
+        list(sensitive_seen.keys()),
+        secret_alerts,
+        len(lockfiles_seen),
+        len(submodule_paths),
+    )
+
+
+def _redact_pem_blocks_linear(text: str) -> str:
+    """Linear-time stateful PEM private-key redaction (handles unclosed truncated blocks)."""
+    out: list[str] = []
+    in_key = False
+    for line in text.splitlines(keepends=True):
+        if in_key:
+            if line.startswith("diff --git "):
+                in_key = False
+                out.append(line)
+            elif _PEM_END_RE.search(line):
+                in_key = False
+            continue
+        if _PEM_BEGIN_RE.search(line):
+            in_key = True
+            prefix = "+" if line.startswith("+") else ("-" if line.startswith("-") else "")
+            ending = "\n" if line.endswith("\n") else ""
+            out.append(f"{prefix}[REDACTED PRIVATE KEY]{ending}")
+            if _PEM_END_RE.search(line):
+                in_key = False
+            continue
+        out.append(line)
+    return "".join(out)
 
 
 def redact_secrets(text: str, runtime_secrets: Iterable[str]) -> str:
-    redacted = text
+    redacted = _redact_pem_blocks_linear(text)
     for secret in runtime_secrets:
         if secret and len(secret) >= 6:
             redacted = redacted.replace(secret, "[REDACTED]")
     for pattern in REDACTION_PATTERNS:
-        if pattern.groups:
+        if pattern.groups == 2:
+            redacted = pattern.sub(r"\1[REDACTED]\2", redacted)
+        elif pattern.groups == 1:
             redacted = pattern.sub(r"\1[REDACTED]", redacted)
         else:
             redacted = pattern.sub("[REDACTED]", redacted)
@@ -428,15 +789,25 @@ def collect_git_diff(
     rev_proc = _run_git(workspace, ["rev-parse", "HEAD"])
     head_sha = rev_proc.stdout.strip() if rev_proc.returncode == 0 else "unknown"
 
-    resolved_base, raw_diff = _resolve_raw_diff(
+    resolved_base, range_args, shallow_clone = _resolve_diff_range(workspace, base_ref=base_ref)
+    numstat_entries = _collect_numstat(
         workspace,
-        base_ref=base_ref,
+        range_args=range_args,
         include_paths=include_paths,
     )
-    filtered_diff, file_stats, sensitive_files, secret_alerts = _analyze_and_filter_diff(
-        raw_diff,
-        exclude_patterns,
+    raw_diff, raw_truncated = _resolve_raw_diff(
+        workspace,
+        range_args=range_args,
+        include_paths=include_paths,
     )
+    (
+        filtered_diff,
+        file_stats,
+        sensitive_files,
+        secret_alerts,
+        lockfiles_changed,
+        submodule_files,
+    ) = _analyze_and_filter_diff(raw_diff, exclude_patterns, numstat_entries)
     sanitized = redact_secrets(filtered_diff, runtime_secrets)
     stat_lines = [f"- {item.path} (+{item.additions}/-{item.deletions})" for item in file_stats[:50]]
     if len(file_stats) > 50:
@@ -447,8 +818,18 @@ def collect_git_diff(
     encoded = bounded_diff.encode("utf-8")
     total_add = sum(item.additions for item in file_stats)
     total_del = sum(item.deletions for item in file_stats)
-    test_count = sum(1 for item in file_stats if item.is_test)
-    source_count = len(file_stats) - test_count
+    test_count = sum(1 for item in file_stats if item.role == "test")
+    docs_count = sum(1 for item in file_stats if item.role == "docs")
+    ci_items = [item for item in file_stats if item.role == "ci"]
+    ci_count = len(ci_items)
+    binary_count = sum(1 for item in file_stats if item.is_binary)
+    source_count = sum(1 for item in file_stats if item.role == "source")
+
+    source_add = sum(item.additions for item in file_stats if item.role == "source")
+    test_add = sum(item.additions for item in file_stats if item.role == "test")
+    test_del = sum(item.deletions for item in file_stats if item.role == "test")
+    test_net_deletions = max(0, test_del - test_add) if source_add > 0 else 0
+
     top_files = tuple(
         sorted(file_stats, key=lambda item: item.additions + item.deletions, reverse=True)[:10]
     )
@@ -461,7 +842,7 @@ def collect_git_diff(
         changed_files=len(file_stats),
         diff_bytes=len(encoded),
         diff_sha256=hashlib.sha256(encoded).hexdigest(),
-        truncated=truncated,
+        truncated=truncated or raw_truncated,
         skipped_sensitive=len(sensitive_files),
         additions=total_add,
         deletions=total_del,
@@ -471,6 +852,17 @@ def collect_git_diff(
         top_files=top_files,
         sensitive_files=tuple(sensitive_files),
         secret_alerts=tuple(secret_alerts[:25]),
+        all_files=tuple(file_stats),
+        docs_files=docs_count,
+        ci_files=ci_count,
+        binary_files=binary_count,
+        submodule_files=submodule_files,
+        lockfiles_changed=lockfiles_changed,
+        total_secret_alerts=len(secret_alerts),
+        raw_truncated=raw_truncated,
+        shallow_clone=shallow_clone,
+        test_net_deletions=test_net_deletions,
+        ci_paths=tuple(item.path for item in ci_items),
     )
 
 
@@ -488,6 +880,8 @@ def format_diff_context(bundle: GitDiffBundle) -> str:
     ]
     if bundle.skipped_sensitive > 0:
         header.append(f"sensitive_files_excluded: {bundle.skipped_sensitive}")
+    if bundle.ci_files > 0:
+        header.append(f"ci_files_changed: {bundle.ci_files}")
     if bundle.stat_text:
         header.extend(["", "=== CHANGED FILES ===", bundle.stat_text])
     if bundle.diff_text.strip():
@@ -497,13 +891,22 @@ def format_diff_context(bundle: GitDiffBundle) -> str:
     return "\n".join(header)
 
 
+def _sanitized_check_env() -> dict[str, str]:
+    """Strip action credentials and GitHub tokens before running untrusted PR check commands."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("AO_") and key not in STRIPPED_CHECK_ENV_EXACT
+    }
+
+
 def run_check_command(
     workspace: Path,
     command: str,
     *,
     timeout_seconds: int = DEFAULT_CHECK_TIMEOUT_SECONDS,
 ) -> CheckOutcome:
-    """Execute one optional check command with shell=False and return raw process metadata."""
+    """Execute one optional check command with shell=False, stripped secret env, and bounded hashing."""
     stripped = command.strip()
     if not stripped:
         raise ValueError("check-command must not be empty.")
@@ -517,29 +920,48 @@ def run_check_command(
         raise ValueError("check-command must be a single command without shell operators.")
 
     started = time.monotonic()
+    digest = hashlib.sha256()
+    child_env = _sanitized_check_env()
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             cwd=workspace,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             shell=False,
-            check=False,
         )
-        exit_code = proc.returncode
-        combined = (proc.stdout + "\n" + proc.stderr).encode("utf-8", errors="replace")
+        assert proc.stdout is not None
+        seen = 0
+        deadline = started + timeout_seconds
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise subprocess.TimeoutExpired(argv, timeout_seconds)
+                chunk = proc.stdout.read(65_536)
+                if not chunk:
+                    break
+                if seen < MAX_CHECK_OUTPUT_BYTES:
+                    take = chunk[: MAX_CHECK_OUTPUT_BYTES - seen]
+                    digest.update(take)
+                    seen += len(take)
+            exit_code = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        finally:
+            proc.stdout.close()
     except FileNotFoundError:
         exit_code = 127
-        combined = f"Executable not found: {argv[0]}".encode()
+        digest.update(f"Executable not found: {argv[0]}".encode())
     except subprocess.TimeoutExpired:
         exit_code = 124
-        combined = f"Command timed out after {timeout_seconds}s.".encode()
+        digest.update(f"Command timed out after {timeout_seconds}s.".encode())
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     return CheckOutcome(
         command=stripped,
         exit_code=exit_code,
         duration_ms=elapsed_ms,
-        stdout_sha256=hashlib.sha256(combined).hexdigest(),
+        stdout_sha256=digest.hexdigest(),
     )

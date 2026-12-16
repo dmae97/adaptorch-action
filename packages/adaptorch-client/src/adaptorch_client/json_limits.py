@@ -17,7 +17,7 @@ _CHUNK: Final = 65_536
 
 
 def max_nesting_exceeds(text: str, limit: int) -> bool:
-    """Return whether any prefix opens more than ``limit`` unclosed containers.
+    """Return whether any prefix opens more than ``limit`` unclosed containers or underflows.
 
     Brackets inside strings never count. The regex and the running sum run in C,
     so a multi-megabyte body costs milliseconds instead of a per-character loop.
@@ -26,12 +26,12 @@ def max_nesting_exceeds(text: str, limit: int) -> bool:
     depth = 0
     while chunk := tuple(map(_STEP, islice(structure, _CHUNK))):
         sums = tuple(accumulate(chunk, initial=depth))
-        if max(sums) > limit:
+        if min(sums) < 0 or max(sums) > limit:
             return True
         depth = sums[-1]
     return False
 
 
-def require_json_depth(text: str) -> None:
-    if max_nesting_exceeds(text, MAX_JSON_DEPTH):
-        raise AdaptOrchAPIError("AdaptOrch JSON nesting exceeds 64 levels")
+def require_json_depth(text: str, *, max_depth: int = MAX_JSON_DEPTH) -> None:
+    if max_nesting_exceeds(text, max_depth):
+        raise AdaptOrchAPIError(f"AdaptOrch JSON nesting invalid or exceeds {max_depth} levels")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from threading import TIMEOUT_MAX
@@ -10,18 +11,34 @@ from urllib.parse import urlsplit
 from adaptorch_client.provider import ProviderCredential as ProviderCredential
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "169.254.169.254"})
 _UNSAFE_URL_CHARACTERS = frozenset({"\\", "?", "#"})
+
+
+def _is_blocked_metadata_host(hostname: str) -> bool:
+    lowered = hostname.rstrip(".").lower()
+    if lowered in _METADATA_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(lowered)
+    except ValueError:
+        return False
+    return ip.is_link_local or ip.is_unspecified or ip.is_multicast
 
 
 def validate_api_url(api_url: str) -> str:
     """Validate an AdaptOrch API base URL and return it without a trailing slash.
 
-    Raise ``ValueError`` for surrounding whitespace, control characters,
-    backslashes, embedded credentials, a path, query, or fragment, port 0,
-    a missing host, or plain HTTP on a non-loopback host.
+    Raise ``ValueError`` for surrounding whitespace, control or non-ASCII
+    characters, backslashes, embedded credentials, a path, query, or fragment,
+    port 0, a missing host, cloud metadata/link-local targets, or plain HTTP on
+    a non-loopback host.
     """
     if api_url != api_url.strip() or any(
-        character in _UNSAFE_URL_CHARACTERS or ord(character) < 32 or ord(character) == 127
+        character in _UNSAFE_URL_CHARACTERS
+        or character.isspace()
+        or ord(character) < 32
+        or ord(character) >= 127
         for character in api_url
     ):
         raise ValueError("api_url contains unsafe characters")
@@ -35,6 +52,8 @@ def validate_api_url(api_url: str) -> str:
 
     if hostname is None or not parsed.netloc:
         raise ValueError("api_url must include a host")
+    if _is_blocked_metadata_host(hostname):
+        raise ValueError("api_url must not target link-local or metadata hosts")
     if port == 0:
         raise ValueError("api_url port must be positive")
     if parsed.username is not None or parsed.password is not None:
@@ -58,11 +77,15 @@ class ClientConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "api_url", validate_api_url(self.api_url))
-        if not self.api_key.strip() or any(
-            ord(character) < 32 or ord(character) == 127 or ord(character) > 255
-            for character in self.api_key
+        if (
+            not self.api_key
+            or self.api_key != self.api_key.strip()
+            or any(
+                ord(character) < 32 or 127 <= ord(character) <= 159 or ord(character) > 255
+                for character in self.api_key
+            )
         ):
-            raise ValueError("api_key must be a non-empty HTTP header value")
+            raise ValueError("api_key must be a non-empty HTTP header value without outer whitespace")
         if (
             type(self.timeout_seconds) not in (int, float)
             or not 0 < self.timeout_seconds <= TIMEOUT_MAX

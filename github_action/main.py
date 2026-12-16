@@ -1,7 +1,8 @@
 """GitHub Action adapter for AdaptOrch PR Diff Guard (no API key) and remote API client.
 
 Zero proprietary engine algorithms, tampering heuristics, or verdict formulas live here.
-Without api-key, runs generic PR git diff summary + secret-leak guard + sticky PR comment.
+Zero BYOK: per-request provider credentials (X-Provider* / X-BYOK*) are permanently disabled.
+Without api-key, runs keyless local PESCO-LITE PR Guard + SARIF 2.1.0 + Zero-Source receipt.
 With api-key, submits runs (with optional sanitized git diff) to the remote AdaptOrch service.
 """
 
@@ -27,9 +28,10 @@ from adaptorch_client import (
     AdaptOrchClient,
     ClientConfig,
     PollPolicy,
-    ProviderCredential,
 )
+from adaptorch_client.json_limits import require_json_depth
 from git_diff import (
+    DEFAULT_CHECK_TIMEOUT_SECONDS,
     DEFAULT_DIFF_MAX_BYTES,
     MAX_DIFF_MAX_BYTES,
     MIN_DIFF_MAX_BYTES,
@@ -40,11 +42,14 @@ from git_diff import (
 )
 from pesco_lite import evaluate_pesco_lite
 from pr_comment import (
+    escape_annotation_data,
     escape_annotation_prop,
     format_pr_guard_markdown,
     format_report_markdown,
     post_or_update_pr_comment,
 )
+from receipt import write_zero_source_receipt
+from sarif import write_sarif_file
 
 MAX_INPUT_BYTES = 1024 * 1024
 MAX_PROMPT_BYTES = 64 * 1024
@@ -52,12 +57,18 @@ DEFAULT_DIFF_PROMPT = (
     "Review this pull request git diff and report execution and verification evidence."
 )
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
+OUTPUT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+SAFE_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
 RESULTS = {"OK", "DEGRADED", "FAILED"}
 EVALUATIONS = {
     "PENDING", "RUNNING", "COMPLETED", "PASSED", "FAILED", "NOT_RUN", "ERROR",
     "INCONCLUSIVE", "SKIPPED",
 }
 VERIFICATIONS = {"PASSED", "FAILED", "NOT_RUN", "INCONCLUSIVE"}
+BYOK_REMOVED_MESSAGE = (
+    "byok_removed: Per-request BYOK provider inputs (provider, provider-model, provider-api-key) "
+    "are disabled. Omit them and use keyless PESCO-LITE mode or hosted api-key only."
+)
 
 
 class ActionError(Exception):
@@ -80,10 +91,14 @@ def parse_bool(name: str, *, default: bool) -> bool:
 
 
 def write_output(name: str, value: str) -> None:
+    if not OUTPUT_NAME_RE.fullmatch(name):
+        fail("Invalid GITHUB_OUTPUT variable name.")
     path = os.environ.get("GITHUB_OUTPUT")
     if not path:
         fail("GITHUB_OUTPUT is required when running this action.")
     delimiter = f"adaptorch_{uuid.uuid4().hex}"
+    while delimiter in value:
+        delimiter = f"adaptorch_{uuid.uuid4().hex}"
     with open(path, "a", encoding="utf-8") as output:
         output.write(f"{name}<<{delimiter}\n{value}\n{delimiter}\n")
 
@@ -92,7 +107,15 @@ def write_summary(markdown: str) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not path or not markdown:
         return
+    needs_newline = False
+    summary_path = Path(path)
+    if summary_path.is_file() and summary_path.stat().st_size > 0:
+        with summary_path.open("rb") as existing:
+            existing.seek(-1, os.SEEK_END)
+            needs_newline = existing.read(1) != b"\n"
     with open(path, "a", encoding="utf-8") as output:
+        if needs_newline:
+            output.write("\n")
         output.write(markdown)
 
 
@@ -123,27 +146,39 @@ def workspace_root() -> Path:
 
 def workspace_path(value: str, *, new_file: bool = False) -> Path:
     if not value or Path(value).is_absolute() or "\x00" in value:
-        fail("Input and report paths must be relative to GITHUB_WORKSPACE.")
+        fail("Input and output paths must be relative to GITHUB_WORKSPACE.")
     root = workspace_root()
     try:
         path = (root / value).resolve()
         path.relative_to(root)
     except (OSError, RuntimeError, ValueError):
-        fail("Input and report paths must stay inside GITHUB_WORKSPACE.")
+        fail("Input and output paths must stay inside GITHUB_WORKSPACE.")
     if new_file and (path.exists() or not path.parent.is_dir()):
-        fail("The report path must not exist and its parent directory must exist.")
+        fail("The output file path must not exist and its parent directory must exist.")
     return path
 
 
 def read_input_file(name: str) -> str:
     try:
-        with workspace_path(name).open("rb") as file:
+        path = workspace_path(name)
+        if not path.is_file():
+            fail("The run specification or context file must be a regular file.")
+        with path.open("rb") as file:
             data = file.read(MAX_INPUT_BYTES + 1)
         if len(data) > MAX_INPUT_BYTES:
             fail("The run specification or context file exceeds 1 MiB.")
         return data.decode("utf-8")
+    except ActionError:
+        raise
     except (OSError, UnicodeError):
         fail("Cannot read the run specification or context file as UTF-8.")
+
+
+def _parse_finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        fail("The run specification must contain valid finite JSON numbers.")
+    return value
 
 
 def make_spec(prompt: str, spec_file: str, context_file: str) -> dict:
@@ -159,12 +194,21 @@ def make_spec(prompt: str, spec_file: str, context_file: str) -> dict:
         if context_file:
             result["global_context"] = read_input_file(context_file)
         return result
+    raw_spec = read_input_file(spec_file)
     try:
+        require_json_depth(raw_spec)
+
         def reject_constant(_value: str) -> NoReturn:
             fail("The run specification must contain valid JSON.")
 
-        result = json.loads(read_input_file(spec_file), parse_constant=reject_constant)
-    except (ValueError, RecursionError):
+        result = json.loads(
+            raw_spec,
+            parse_constant=reject_constant,
+            parse_float=_parse_finite_float,
+        )
+    except ActionError:
+        raise
+    except (AdaptOrchAPIError, ValueError, RecursionError):
         fail("The run specification must contain valid JSON.")
     if not isinstance(result, dict) or not isinstance(result.get("subtasks"), list):
         fail("The run specification must be an object with a non-empty subtasks array.")
@@ -198,8 +242,16 @@ def valid_run_id(value: str, secrets: tuple[str, ...]) -> str:
     return value
 
 
+def _github_api_url() -> str:
+    return (
+        os.environ.get("AO_GITHUB_API_URL", "").strip()
+        or os.environ.get("GITHUB_API_URL", "").strip()
+        or "https://api.github.com"
+    )
+
+
 def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
-    """Zero-API-Key Local PESCO-LITE Advisor, PR Diff Guard & Sticky PR Comment."""
+    """Zero-API-Key Local PESCO-LITE Advisor, PR Diff Guard, SARIF & Zero-Source Receipt."""
     diff_base_ref = os.environ.get("AO_DIFF_BASE_REF", "")
     diff_paths_raw = os.environ.get("AO_DIFF_PATHS", "")
     diff_exclude_raw = os.environ.get("AO_DIFF_EXCLUDE", "")
@@ -210,11 +262,24 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
         MAX_DIFF_MAX_BYTES,
     )
     check_command = os.environ.get("AO_CHECK_COMMAND", "").strip()
+    check_timeout = number(
+        "AO_CHECK_TIMEOUT_SECONDS",
+        str(DEFAULT_CHECK_TIMEOUT_SECONDS),
+        5,
+        3600,
+    )
     fail_on_secrets = parse_bool("AO_FAIL_ON_SECRETS", default=True)
+    fail_on_zero_tests = parse_bool("AO_FAIL_ON_ZERO_TESTS", default=False)
+    annotations_enabled = parse_bool("AO_ANNOTATIONS", default=True)
     max_pr_size = os.environ.get("AO_MAX_PR_SIZE", "off").strip() or "off"
+    sarif_file = os.environ.get("AO_SARIF_FILE", "").strip()
+    receipt_file = os.environ.get("AO_RECEIPT_FILE", "").strip()
     comment_on_pr = parse_bool("AO_COMMENT_ON_PR", default=True)
     github_token = os.environ.get("AO_GITHUB_TOKEN", "")
-    github_api_url = os.environ.get("AO_GITHUB_API_URL", "") or "https://api.github.com"
+    github_api_url = _github_api_url()
+
+    sarif_target = workspace_path(sarif_file, new_file=True) if sarif_file else None
+    receipt_target = workspace_path(receipt_file, new_file=True) if receipt_file else None
 
     try:
         include_paths = parse_pathspecs(diff_paths_raw, field_name="diff-paths")
@@ -233,7 +298,11 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
     check_outcome = None
     if check_command:
         try:
-            check_outcome = run_check_command(workspace_root(), check_command)
+            check_outcome = run_check_command(
+                workspace_root(),
+                check_command,
+                timeout_seconds=check_timeout,
+            )
         except ValueError as exc:
             fail(str(exc))
 
@@ -243,14 +312,44 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
             check_outcome=check_outcome,
             fail_on_secrets=fail_on_secrets,
             max_pr_size=max_pr_size,
+            fail_on_zero_tests=fail_on_zero_tests,
         )
     except ValueError as exc:
         fail(str(exc))
 
-    secret_blocked = fail_on_secrets and len(bundle.secret_alerts) > 0
+    secret_total = max(len(bundle.secret_alerts), bundle.total_secret_alerts)
+    secret_blocked = fail_on_secrets and secret_total > 0
     check_failed = check_outcome is not None and check_outcome.exit_code != 0
     size_blocked = advice.size_exceeded
-    blocked = secret_blocked or check_failed or size_blocked
+    zero_test_blocked = fail_on_zero_tests and bundle.source_files > 0 and bundle.test_files == 0
+    blocked = secret_blocked or check_failed or size_blocked or zero_test_blocked
+
+    sarif_sha = ""
+    if sarif_target is not None:
+        try:
+            sarif_sha = write_sarif_file(
+                sarif_target,
+                bundle,
+                advice,
+                fail_on_secrets=fail_on_secrets,
+            )
+        except OSError:
+            fail("Could not write the requested SARIF file.")
+
+    receipt_sha = ""
+    if receipt_target is not None:
+        try:
+            receipt_sha = write_zero_source_receipt(
+                receipt_target,
+                bundle,
+                advice,
+                check_outcome=check_outcome,
+                blocked=blocked,
+            )
+        except OSError:
+            fail("Could not write the requested Zero-Source receipt file.")
+
+    plan_json = json.dumps(advice.to_plan_payload(), sort_keys=True, separators=(",", ":"))
 
     set_output(values, "status", "FAILED" if blocked else "SUCCEEDED")
     set_output(values, "pesco-mode", advice.mode)
@@ -258,6 +357,7 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
     set_output(values, "pesco-risk", advice.risk)
     set_output(values, "pesco-reason", advice.reason)
     set_output(values, "pesco-checks", advice.checks_summary())
+    set_output(values, "pesco-plan-json", plan_json)
     set_output(values, "diff-sha256", bundle.diff_sha256)
     set_output(values, "diff-files", str(bundle.changed_files))
     set_output(values, "diff-bytes", str(bundle.diff_bytes))
@@ -266,25 +366,49 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
     set_output(values, "additions", str(bundle.additions))
     set_output(values, "deletions", str(bundle.deletions))
     set_output(values, "test-files", str(bundle.test_files))
-    set_output(values, "secret-alerts", str(len(bundle.secret_alerts)))
+    set_output(values, "ci-files", str(bundle.ci_files))
+    set_output(values, "binary-files", str(bundle.binary_files))
+    set_output(values, "secret-alerts", str(secret_total))
+    if sarif_sha:
+        set_output(values, "sarif-sha256", sarif_sha)
+    if receipt_sha:
+        set_output(values, "receipt-sha256", receipt_sha)
     if check_outcome is not None:
         set_output(values, "check-exit-code", str(check_outcome.exit_code))
 
-    level = "error" if fail_on_secrets else "warning"
-    for alert in bundle.secret_alerts:
-        safe_file = escape_annotation_prop(alert.file)
-        print(
-            f"::{level} file={safe_file},line={alert.line},"
-            f"title=AdaptOrch Secret Guard ({alert.rule})::"
-            f"Potential credential or sensitive file change detected ({alert.rule}).",
-            flush=True,
-        )
+    if annotations_enabled:
+        level = "error" if fail_on_secrets else "warning"
+        for alert in bundle.secret_alerts:
+            safe_file = escape_annotation_prop(alert.file)
+            safe_msg = escape_annotation_data(
+                f"Potential credential or sensitive file change detected ({alert.rule})."
+            )
+            print(
+                f"::{level} file={safe_file},line={alert.line},"
+                f"title=AdaptOrch Secret Guard ({escape_annotation_prop(alert.rule)})::"
+                f"{safe_msg}",
+                flush=True,
+            )
+        for ci_path in bundle.ci_paths:
+            safe_file = escape_annotation_prop(ci_path)
+            print(
+                f"::warning file={safe_file},line=1,title=AdaptOrch CI Workflow Touch::"
+                "CI/workflow definition modified; verify permissions and commit-SHA pinning.",
+                flush=True,
+            )
+        if bundle.shallow_clone:
+            print(
+                "::warning title=AdaptOrch Shallow Clone::"
+                "Shallow git history detected; configure actions/checkout with fetch-depth: 0.",
+                flush=True,
+            )
 
     markdown = format_pr_guard_markdown(
         bundle,
         check_outcome=check_outcome,
         blocked=blocked,
         pesco_advice=advice,
+        receipt_sha256=receipt_sha,
     )
     summary_holder.append(markdown)
 
@@ -302,13 +426,14 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
         f"AdaptOrch PESCO-LITE: topology={advice.topology}, risk={advice.risk}, "
         f"size={bundle.size_label}, files={bundle.changed_files} "
         f"(+{bundle.additions}/-{bundle.deletions}), "
-        f"test_files={bundle.test_files}, secret_alerts={len(bundle.secret_alerts)}",
+        f"test_files={bundle.test_files}, ci_files={bundle.ci_files}, "
+        f"secret_alerts={secret_total}",
         flush=True,
     )
 
     if secret_blocked:
         fail(
-            f"Detected {len(bundle.secret_alerts)} potential secret or sensitive-file change(s); "
+            f"Detected {secret_total} potential secret or sensitive-file change(s); "
             "remove credentials or set fail-on-secrets: false."
         )
     if check_failed and check_outcome is not None:
@@ -318,6 +443,11 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
             f"PR size {bundle.size_label} meets or exceeds max-pr-size={max_pr_size.upper()}; "
             "split the PR or adjust max-pr-size."
         )
+    if zero_test_blocked:
+        fail(
+            f"{bundle.source_files} source file(s) changed with 0 test files updated "
+            "(fail-on-zero-tests is enabled)."
+        )
 
 
 def execute(values: dict[str, str], summary_holder: list[str]) -> None:
@@ -325,9 +455,9 @@ def execute(values: dict[str, str], summary_holder: list[str]) -> None:
     if not os.environ.get("GITHUB_OUTPUT"):
         fail("GITHUB_OUTPUT is required when running this action.")
     token = os.environ.get("AO_API_KEY", "").strip()
-    provider = os.environ.get("AO_PROVIDER", "")
-    model = os.environ.get("AO_PROVIDER_MODEL", "")
-    provider_key = os.environ.get("AO_PROVIDER_KEY", "")
+    provider = os.environ.get("AO_PROVIDER", "").strip()
+    model = os.environ.get("AO_PROVIDER_MODEL", "").strip()
+    provider_key = os.environ.get("AO_PROVIDER_KEY", "").strip()
     prompt = os.environ.get("AO_PROMPT", "")
     spec_file = os.environ.get("AO_SPEC_FILE", "")
     context_file = os.environ.get("AO_CONTEXT_FILE", "")
@@ -335,14 +465,15 @@ def execute(values: dict[str, str], summary_holder: list[str]) -> None:
     idempotency = os.environ.get("AO_IDEMPOTENCY_KEY", "")
     report_file = os.environ.get("AO_REPORT_FILE", "")
 
+    # Zero-BYOK fail-closed boundary: reject any per-request provider credentials immediately.
+    if any((provider, model, provider_key)):
+        fail(BYOK_REMOVED_MESSAGE)
+
     if not token:
         remote_only = any((
             prompt.strip(),
             spec_file,
             resume,
-            provider,
-            model,
-            provider_key,
             report_file,
         ))
         if remote_only:
@@ -357,20 +488,17 @@ def execute(values: dict[str, str], summary_holder: list[str]) -> None:
     diff_exclude_raw = os.environ.get("AO_DIFF_EXCLUDE", "")
     comment_on_pr = parse_bool("AO_COMMENT_ON_PR", default=True)
     github_token = os.environ.get("AO_GITHUB_TOKEN", "")
-    github_api_url = os.environ.get("AO_GITHUB_API_URL", "") or "https://api.github.com"
+    github_api_url = _github_api_url()
 
     if resume and (
         idempotency
         or context_file
-        or provider
-        or model
-        or provider_key
         or include_git_diff
         or diff_base_ref
         or diff_paths_raw
         or diff_exclude_raw
     ):
-        fail("resume-run-id cannot be combined with submission inputs or provider credentials.")
+        fail("resume-run-id cannot be combined with submission inputs.")
     if include_git_diff:
         if sum(bool(value) for value in (prompt.strip(), spec_file)) > 1:
             fail("Choose at most one of prompt or run-spec-file when include-git-diff is true.")
@@ -380,8 +508,6 @@ def execute(values: dict[str, str], summary_holder: list[str]) -> None:
             fail("Choose exactly one of prompt, run-spec-file, and resume-run-id.")
         effective_prompt = prompt
 
-    if any((provider, model, provider_key)) and not all((provider, model, provider_key)):
-        fail("provider, provider-model, and provider-api-key must be supplied together.")
     if verification not in {"off", "report", "required"}:
         fail("verification must be off, report, or required.")
     timeout = number("AO_WAIT_TIMEOUT", "180", 1, 3600)
@@ -420,7 +546,9 @@ def execute(values: dict[str, str], summary_holder: list[str]) -> None:
         set_output(values, "additions", str(bundle.additions))
         set_output(values, "deletions", str(bundle.deletions))
         set_output(values, "test-files", str(bundle.test_files))
-        set_output(values, "secret-alerts", str(len(bundle.secret_alerts)))
+        set_output(values, "ci-files", str(bundle.ci_files))
+        set_output(values, "binary-files", str(bundle.binary_files))
+        set_output(values, "secret-alerts", str(max(len(bundle.secret_alerts), bundle.total_secret_alerts)))
 
     if idempotency:
         try:
@@ -432,7 +560,6 @@ def execute(values: dict[str, str], summary_holder: list[str]) -> None:
         idempotency = str(uuid.uuid4())
     if any(secret and secret == idempotency for secret in secrets):
         fail("idempotency-key must not be an API credential.")
-    credential = ProviderCredential(provider, model, provider_key) if provider else None
     config = ClientConfig(os.environ.get("AO_API_URL", "") or "https://adaptorch.com", token)
     with AdaptOrchClient(config) as client:
         if resume:
@@ -441,7 +568,7 @@ def execute(values: dict[str, str], summary_holder: list[str]) -> None:
             set_output(values, "idempotency-key", idempotency)
             print(f"AdaptOrch submission ID: {idempotency}", flush=True)
             assert spec is not None
-            admitted = client.submit_run(spec, idempotency, provider_credential=credential)
+            admitted = client.submit_run(spec, idempotency)
             run_id = valid_run_id(admitted.run_id, secrets)
         set_output(values, "run-id", run_id)
         print(f"AdaptOrch run ID: {run_id}", flush=True)
@@ -503,13 +630,17 @@ def main() -> int:
         execute(values, summary_holder)
         return 0
     except ActionError as error:
-        print(f"::error::{error}", file=sys.stderr)
+        print(f"::error::{escape_annotation_data(str(error))}", file=sys.stderr)
     except AdaptOrchAPIError as error:
         status = error.status_code
         suffix = f" (HTTP {status})" if isinstance(status, int) and 100 <= status <= 599 else ""
+        safe_code = (
+            f" [{error.code}]"
+            if isinstance(error.code, str) and SAFE_ERROR_CODE_RE.fullmatch(error.code)
+            else ""
+        )
         print(
-            f"::error::AdaptOrch request or response failed{suffix}; "
-            "use the same submission ID to recover.",
+            f"::error::{escape_annotation_data(f'AdaptOrch request or response failed{suffix}{safe_code}; use the same submission ID to recover.')}",
             file=sys.stderr,
         )
     except (OSError, ValueError, TypeError, OverflowError):

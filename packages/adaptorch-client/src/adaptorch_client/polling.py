@@ -56,6 +56,10 @@ class RunPollResult:
     elapsed_seconds: float
 
 
+_TRANSIENT_POLL_STATUSES: Final = frozenset({429, 502, 503, 504})
+_MAX_TRANSIENT_POLL_RETRIES: Final = 2
+
+
 def wait_for_run(
     fetch: Callable[[float], Run],
     policy: PollPolicy,
@@ -65,9 +69,9 @@ def wait_for_run(
 ) -> RunPollResult:
     """Pass remaining time to each read, stop between calls, retain the last observation.
 
-    The HTTP layer must honor its own timeout. This loop cannot forcibly interrupt
-    a blocking transport or cancel server-side execution. Transport errors propagate
-    immediately; the caller chooses whether to attempt a later read.
+    Evaluates terminal/unsupported status before deadline checks so a completed run
+    returned on the final poll is never misclassified as DEADLINE. Retries transient
+    5xx/429 read-only poll errors up to 2 times within the remaining deadline.
     """
     start = last = clock()
     if not math.isfinite(start):
@@ -75,6 +79,7 @@ def wait_for_run(
     deadline = start + policy.timeout_seconds
     run: Run | None = None
     polls = 0
+    transient_retries = 0
 
     def now() -> float:
         nonlocal last
@@ -88,16 +93,30 @@ def wait_for_run(
         remaining = deadline - now()
         if remaining <= 0:
             return RunPollResult(run, polls, PollStopReason.DEADLINE, last - start)
-        run = fetch(remaining)
+        try:
+            run = fetch(remaining)
+            transient_retries = 0
+        except AdaptOrchAPIError as error:
+            if (
+                error.status_code in _TRANSIENT_POLL_STATUSES
+                and transient_retries < _MAX_TRANSIENT_POLL_RETRIES
+            ):
+                transient_retries += 1
+                elapsed = now() - start
+                if last >= deadline:
+                    return RunPollResult(run, polls, PollStopReason.DEADLINE, elapsed)
+                sleep(min(policy.interval_seconds, deadline - last))
+                continue
+            raise
         polls += 1
         elapsed = now() - start
-        if last >= deadline:
-            return RunPollResult(run, polls, PollStopReason.DEADLINE, elapsed)
         status = run.status.lower()
         if status in _TERMINAL:
             return RunPollResult(run, polls, PollStopReason.TERMINAL, elapsed)
         if status not in _PENDING:
             return RunPollResult(run, polls, PollStopReason.UNSUPPORTED_STATUS, elapsed)
+        if last >= deadline:
+            return RunPollResult(run, polls, PollStopReason.DEADLINE, elapsed)
         if polls < policy.max_polls:
             sleep(min(policy.interval_seconds, deadline - last))
     return RunPollResult(run, polls, PollStopReason.POLL_LIMIT, last - start)

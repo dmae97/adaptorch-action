@@ -110,10 +110,17 @@ def _quickack(connection: http.client.HTTPConnection) -> None:
 
 
 def _dropped(connection: http.client.HTTPConnection) -> bool:
-    """An idle socket that is readable has seen EOF or bytes nobody asked for."""
+    """An idle socket that is readable or holds buffered TLS bytes is not clean."""
     sock = connection.sock
     if sock is None:
         return True
+    pending = getattr(sock, "pending", None)
+    if callable(pending):
+        try:
+            if pending() > 0:
+                return True
+        except OSError:
+            return True
     try:
         if hasattr(select, "poll"):
             poller = select.poll()
@@ -202,7 +209,7 @@ class _KeepAliveMixin:
         replayable = method in _REPLAYABLE_METHODS
         for attempt in (0, 1):
             connection, reused = self._pool.checkout(
-                self._scheme, host, req.timeout, reuse=replayable
+                self._scheme, host, req.timeout, reuse=replayable and attempt == 0
             )
             resend = reused and attempt == 0
             try:

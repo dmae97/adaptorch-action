@@ -22,6 +22,8 @@ ALLOWED = {
     "github_action/main.py",
     "github_action/pesco_lite.py",
     "github_action/pr_comment.py",
+    "github_action/receipt.py",
+    "github_action/sarif.py",
     "github_action/tests/mock_server.py",
     "github_action/tests/test_action.py",
     "github_action/tests/test_git_diff_and_pr.py",
@@ -32,7 +34,14 @@ ALLOWED = {
         "report.py", "responses.py", "transport.py",
     )),
 }
-ALLOWED_INTERNAL_IMPORTS = {"adaptorch_client", "git_diff", "pesco_lite", "pr_comment"}
+ALLOWED_INTERNAL_IMPORTS = {
+    "adaptorch_client",
+    "git_diff",
+    "pesco_lite",
+    "pr_comment",
+    "receipt",
+    "sarif",
+}
 FORBIDDEN_SUFFIXES = {".so", ".pyd", ".pyc", ".pyo", ".whl", ".wasm", ".rs", ".dll", ".dylib"}
 
 SECRET_PATTERNS = {
@@ -56,6 +65,7 @@ FORBIDDEN_IP_PATTERNS = {
         r"TEST_TAMPERING_TRIVIAL_ASSERTION|TEST_TAMPERING_SKIP_ADDED|"
         r"TEST_TAMPERING_ASSERTION_DELETED|scan_unified_diff|local_audit)\b"
     ),
+    "zero-byok header emission": re.compile(r'["\']X-Provider-Key["\']'),
 }
 
 

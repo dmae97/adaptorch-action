@@ -8,19 +8,27 @@ Contains zero proprietary scoring, tampering heuristics, or verdict algorithms.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
+from email.message import Message
 from pathlib import Path
+from typing import IO
 
 from git_diff import CheckOutcome, GitDiffBundle
 from pesco_lite import PescoLiteAdvice
 
 STICKY_MARKER = "<!-- adaptorch-action-report -->"
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+_NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+_MAX_GH_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_COMMENT_PAGES = 10
+_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "169.254.169.254"})
 
 
 def escape_annotation_prop(value: str) -> str:
@@ -33,12 +41,46 @@ def escape_annotation_prop(value: str) -> str:
     )
 
 
+def escape_annotation_data(value: str) -> str:
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_md_code_cell(value: str) -> str:
+    """Safely format untrusted text inside a Markdown table inline-code cell."""
+    cleaned = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in value)
+    cleaned = (
+        cleaned.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+    max_run = 0
+    cur = 0
+    for ch in cleaned:
+        if ch == "`":
+            cur += 1
+            if cur > max_run:
+                max_run = cur
+        else:
+            cur = 0
+    fence = "`" * (max_run + 1)
+    if cleaned.startswith("`") or cleaned.endswith("`") or cleaned.startswith(" ") or cleaned.endswith(" "):
+        return f"{fence} {cleaned} {fence}"
+    return f"{fence}{cleaned}{fence}"
+
+
+def _escape_md_text(value: str) -> str:
+    cleaned = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in value)
+    return cleaned.replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def format_pr_guard_markdown(
     bundle: GitDiffBundle,
     *,
     check_outcome: CheckOutcome | None = None,
     blocked: bool = False,
     pesco_advice: PescoLiteAdvice | None = None,
+    receipt_sha256: str = "",
 ) -> str:
     """Render a concise local PESCO-LITE & PR diff guard comment (zero API key mode)."""
     badge = "ALERT" if blocked else "OK"
@@ -50,6 +92,7 @@ def format_pr_guard_markdown(
     else:
         heading = f"### AdaptOrch PR Diff Guard (`{badge}` · Size `{bundle.size_label}`)"
 
+    secret_total = max(len(bundle.secret_alerts), bundle.total_secret_alerts)
     lines = [
         STICKY_MARKER,
         heading,
@@ -59,17 +102,27 @@ def format_pr_guard_markdown(
     ]
     if pesco_advice is not None:
         lines.extend([
-            f"| Mode | `{pesco_advice.mode}` (zero API key, 100% local runner) |",
+            f"| Mode | `{pesco_advice.mode}` (zero API key, zero BYOK, 100% local runner) |",
             f"| Review Topology | `{pesco_advice.topology}` |",
             f"| Risk Tier | `{pesco_advice.risk}` |",
         ])
+    file_breakdown = f"`{bundle.source_files}` source, `{bundle.test_files}` test"
+    if bundle.docs_files:
+        file_breakdown += f", `{bundle.docs_files}` docs"
+    if bundle.ci_files:
+        file_breakdown += f", `{bundle.ci_files}` CI"
+    if bundle.binary_files:
+        file_breakdown += f", `{bundle.binary_files}` binary"
+
     lines.extend([
         f"| PR Size | `{bundle.size_label}` (`+{bundle.additions}` / `-{bundle.deletions}`) |",
-        f"| Files Changed | `{bundle.changed_files}` (`{bundle.source_files}` source, `{bundle.test_files}` test) |",
-        f"| Secret / Sensitive Alerts | `{len(bundle.secret_alerts)}` |",
-        f"| Base Ref -> Head | `{bundle.base_ref}` -> `{bundle.head_sha[:12]}` |",
+        f"| Files Changed | `{bundle.changed_files}` ({file_breakdown}) |",
+        f"| Secret / Sensitive Alerts | `{secret_total}` |",
+        f"| Base Ref -> Head | {_escape_md_code_cell(bundle.base_ref)} -> `{bundle.head_sha[:12]}` |",
         f"| Diff SHA-256 | `{bundle.diff_sha256[:16]}` |",
     ])
+    if receipt_sha256:
+        lines.append(f"| Zero-Source Receipt SHA-256 | `{receipt_sha256[:16]}` |")
     if check_outcome is not None:
         lines.append(
             f"| Check Command | exit `{check_outcome.exit_code}` "
@@ -78,7 +131,7 @@ def format_pr_guard_markdown(
     if pesco_advice is not None:
         lines.extend([
             "",
-            f"> **PESCO-LITE Advice:** {pesco_advice.reason}",
+            f"> **PESCO-LITE Advice:** {_escape_md_text(pesco_advice.reason)}",
             "",
             "#### PESCO-LITE Structural Checks",
             "",
@@ -86,7 +139,9 @@ def format_pr_guard_markdown(
             "| --- | --- | --- |",
         ])
         for item in pesco_advice.checks:
-            lines.append(f"| `{item.name}` | `{item.status}` | {item.detail} |")
+            lines.append(
+                f"| `{item.name}` | `{item.status}` | {_escape_md_text(item.detail)} |"
+            )
     if bundle.source_files > 0 and bundle.test_files == 0:
         lines.extend([
             "",
@@ -101,7 +156,8 @@ def format_pr_guard_markdown(
             "| --- | --- |",
         ])
         for alert in bundle.secret_alerts:
-            lines.append(f"| `{alert.rule}` | `{alert.file}:{alert.line}` |")
+            loc = f"{alert.file}:{alert.line}"
+            lines.append(f"| `{alert.rule}` | {_escape_md_code_cell(loc)} |")
     if bundle.top_files:
         lines.extend([
             "",
@@ -112,7 +168,9 @@ def format_pr_guard_markdown(
             "| --- | ---: | ---: |",
         ])
         for item in bundle.top_files:
-            lines.append(f"| `{item.path}` | `+{item.additions}` | `-{item.deletions}` |")
+            lines.append(
+                f"| {_escape_md_code_cell(item.path)} | `+{item.additions}` | `-{item.deletions}` |"
+            )
         lines.extend(["", "</details>"])
     if pesco_advice is not None:
         footer = _pr_guard_bridge_footer(pesco_advice)
@@ -122,21 +180,33 @@ def format_pr_guard_markdown(
 
 
 def _pr_guard_bridge_footer(advice: PescoLiteAdvice) -> str:
-    """Invite a local audit only when a test-related check needs attention."""
+    """Emit a concise boundary note only when test or CI checks require review attention."""
     checks = {item.name: item.status for item in advice.checks}
     if checks.get("test-coverage-touch") == "WARN":
         campaign = "zero-test-edit"
-        boundary = "This guard checks whether test files changed. It cannot tell if assertions were weakened."
+        boundary = (
+            "This guard checks structural test-file touch counts; "
+            "it is not a correctness proof and cannot verify assertion strength."
+        )
     elif checks.get("local-check-command") == "FAIL":
         campaign = "check-failed"
-        boundary = "This guard reports the command exit code. It cannot tell if assertions were weakened."
+        boundary = (
+            "This guard reports the local command exit status; "
+            "inspect CI logs and verify fixes before merge."
+        )
+    elif checks.get("ci-workflow-touch") == "WARN":
+        campaign = "ci-workflow-touch"
+        boundary = (
+            "Workflow or action files changed; verify least-privilege permissions "
+            "and commit-SHA pinning before approval."
+        )
     else:
         return ""
 
     url = f"https://adaptorch.com/?utm_source=github-action&utm_medium=pr-comment&utm_campaign={campaign}"
     return (
-        f"<sub>{boundary} [`adaptorch audit`]({url}) flags `assert True`, `it.skip` and deleted "
-        "assertions locally (30 free receipts/mo, no card).</sub>"
+        f"<sub>{boundary} Powered by [AdaptOrch]({url}) "
+        "(Zero-BYOK · host-LLM MCP & hosted verification at [adaptorch.com](https://adaptorch.com)).</sub>"
     )
 
 
@@ -164,7 +234,7 @@ def format_report_markdown(values: dict[str, str]) -> str:
     for key, label in rows:
         value = values.get(key)
         if value:
-            lines.append(f"| {label} | `{value}` |")
+            lines.append(f"| {label} | {_escape_md_code_cell(value)} |")
     diff_sha = values.get("diff-sha256")
     if diff_sha:
         lines.append(f"| Diff SHA-256 | `{diff_sha[:16]}` |")
@@ -183,14 +253,58 @@ def format_report_markdown(values: dict[str, str]) -> str:
     return "\n".join(lines)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: Message,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
+def _build_hardened_opener() -> urllib.request.OpenerDirector:
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+
+
+def _is_blocked_metadata_host(hostname: str) -> bool:
+    lowered = hostname.rstrip(".").lower()
+    if lowered in _METADATA_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(lowered)
+    except ValueError:
+        return False
+    return ip.is_link_local or ip.is_unspecified or ip.is_multicast
+
+
 def _allowed_github_api_base(raw_url: str) -> str:
-    cleaned = (raw_url or "https://api.github.com").rstrip("/")
+    cleaned = (raw_url or "https://api.github.com").strip().rstrip("/")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) >= 127 or ch in {"\\", "?", "#"} for ch in cleaned):
+        raise ValueError("GitHub API base URL contains unsafe characters.")
     parsed = urllib.parse.urlparse(cleaned)
-    if parsed.scheme == "https" and parsed.hostname == "api.github.com":
-        return "https://api.github.com"
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("GitHub API base URL must not include embedded credentials.")
+    if parsed.query or parsed.fragment or not parsed.hostname:
+        raise ValueError("GitHub API base URL is invalid.")
+    if _is_blocked_metadata_host(parsed.hostname):
+        raise ValueError("GitHub API base URL must not target link-local or metadata hosts.")
+    if parsed.scheme == "https":
+        path = parsed.path.rstrip("/")
+        port_part = f":{parsed.port}" if parsed.port else ""
+        return f"https://{parsed.hostname}{port_part}{path}"
     if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"} and parsed.port:
         return f"http://{parsed.hostname}:{parsed.port}"
-    raise ValueError("GitHub API base URL must be https://api.github.com or loopback HTTP.")
+    raise ValueError("GitHub API base URL must use HTTPS (api.github.com / GHES) or loopback HTTP.")
 
 
 def _detect_pr_number() -> int | None:
@@ -212,19 +326,48 @@ def _detect_pr_number() -> int | None:
     return None
 
 
+def _is_bot_comment(item: dict[str, object]) -> bool:
+    user = item.get("user")
+    if not isinstance(user, dict):
+        return False
+    user_type = str(user.get("type", "")).strip()
+    login = str(user.get("login", "")).strip().lower()
+    return user_type == "Bot" or login.endswith("[bot]")
+
+
+def _next_page_url(link_header: str | None, base: str) -> str | None:
+    if not link_header:
+        return None
+    match = _NEXT_LINK_RE.search(link_header)
+    if not match:
+        return None
+    candidate = match.group(1).strip()
+    if not candidate.startswith(base + "/"):
+        return None
+    return candidate
+
+
+def _read_bounded_json(resp: IO[bytes]) -> object:
+    data = resp.read(_MAX_GH_RESPONSE_BYTES + 1)
+    if len(data) > _MAX_GH_RESPONSE_BYTES:
+        raise ValueError("GitHub API response exceeded bounded size limit.")
+    return json.loads(data.decode("utf-8"))
+
+
 def post_or_update_pr_comment(
     body: str,
     *,
     github_token: str,
     github_api_url: str = "https://api.github.com",
 ) -> str:
-    """Create or update one sticky PR comment; returns created|updated|skipped."""
+    """Create or update one bot-owned sticky PR comment; returns created|updated|skipped."""
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     pr_number = _detect_pr_number()
     if not github_token or not pr_number or not REPO_RE.fullmatch(repo):
         return "skipped"
 
     base = _allowed_github_api_base(github_api_url)
+    opener = _build_hardened_opener()
     headers = {
         "Authorization": f"Bearer {github_token}",
         "Accept": "application/vnd.github+json",
@@ -232,21 +375,36 @@ def post_or_update_pr_comment(
         "User-Agent": "adaptorch-action/1",
     }
 
-    list_url = f"{base}/repos/{repo}/issues/{pr_number}/comments?per_page=100"
+    next_url: str | None = f"{base}/repos/{repo}/issues/{pr_number}/comments?per_page=100"
     existing_id: int | None = None
     try:
-        req = urllib.request.Request(list_url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            comments = json.loads(resp.read().decode("utf-8"))
-        if isinstance(comments, list):
-            for item in comments:
-                if (
-                    isinstance(item, dict)
-                    and isinstance(item.get("id"), int)
-                    and STICKY_MARKER in str(item.get("body", ""))
-                ):
-                    existing_id = int(item["id"])
-                    break
+        for _ in range(_MAX_COMMENT_PAGES):
+            if not next_url:
+                break
+            req = urllib.request.Request(next_url, headers=headers, method="GET")
+            with opener.open(req, timeout=15) as resp:
+                comments = _read_bounded_json(resp)
+                link_hdr = resp.headers.get("Link")
+            if isinstance(comments, list):
+                for item in comments:
+                    if (
+                        isinstance(item, dict)
+                        and isinstance(item.get("id"), int)
+                        and _is_bot_comment(item)
+                        and STICKY_MARKER in str(item.get("body", ""))
+                    ):
+                        existing_id = int(item["id"])
+                        break
+            if existing_id is not None:
+                break
+            next_url = _next_page_url(link_hdr, base)
+    except urllib.error.HTTPError as exc:
+        print(
+            f"::notice::AdaptOrch skipped PR comment lookup (HTTP {exc.code}; "
+            "fork PRs or read-only tokens still receive job summaries and annotations).",
+            flush=True,
+        )
+        return "skipped"
     except (urllib.error.URLError, OSError, ValueError):
         return "skipped"
 
@@ -258,13 +416,20 @@ def post_or_update_pr_comment(
             req = urllib.request.Request(
                 patch_url, data=payload, headers=write_headers, method="PATCH"
             )
-            with urllib.request.urlopen(req, timeout=15):
+            with opener.open(req, timeout=15):
                 return "updated"
         post_url = f"{base}/repos/{repo}/issues/{pr_number}/comments"
         req = urllib.request.Request(
             post_url, data=payload, headers=write_headers, method="POST"
         )
-        with urllib.request.urlopen(req, timeout=15):
+        with opener.open(req, timeout=15):
             return "created"
+    except urllib.error.HTTPError as exc:
+        print(
+            f"::notice::AdaptOrch skipped PR comment write (HTTP {exc.code}; "
+            "ensure pull-requests: write permission for non-fork PRs).",
+            flush=True,
+        )
+        return "skipped"
     except (urllib.error.URLError, OSError):
         return "skipped"
