@@ -246,4 +246,4 @@ runs:
           echo "::error::AdaptOrch Action requires Python 3.11 or newer on the runner (add actions/setup-python@v5)." >&2
           exit 1
         fi
-        exec "$PY_BIN" -I -B "$ADAPTORCH_ACTION_PATH/github_action/main.py"
+        exec "$PY_BIN" -I -B -X utf8 "$ADAPTORCH_ACTION_PATH/github_action/main.py"
