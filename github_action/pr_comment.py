@@ -184,9 +184,14 @@ def _pr_guard_bridge_footer(advice: PescoLiteAdvice) -> str:
     checks = {item.name: item.status for item in advice.checks}
     if checks.get("test-coverage-touch") == "WARN":
         campaign = "zero-test-edit"
-        boundary = (
-            "This guard checks structural test-file touch counts; "
-            "it is not a correctness proof and cannot verify assertion strength."
+        url = f"https://adaptorch.com/?utm_source=github-action&utm_medium=pr-comment&utm_campaign={campaign}"
+        return (
+            "<sub>This guard checks that tests were touched. "
+            "It cannot tell if assertions were weakened. "
+            f"[adaptorch audit]({url}) catches `assert True`, `it.skip`, and deleted "
+            "assertions locally, and FAILs when 0 tests ran. "
+            "30 free receipts/mo, no card. "
+            "It does not prove the code is correct.</sub>"
         )
     elif checks.get("local-check-command") == "FAIL":
         campaign = "check-failed"

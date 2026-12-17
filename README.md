@@ -76,6 +76,37 @@ jobs:
 
 ---
 
+## What this guard cannot see
+
+This Action checks structure: diff size, secret patterns, whether test files were touched. It cannot tell if a test was weakened. An agent can change `assert total == 1900` to `assert True`, add `it.skip`, or delete assertions, and every check above still passes. It also cannot tell whether the tests your agent claims passed actually ran.
+
+That is what [adaptorch audit](https://adaptorch.com) is for. It runs on your machine, reads the git diff for tampering signals, and observes the test command exit code. Source code and file paths stay off the server.
+
+|  | PESCO-LITE (this Action) | adaptorch audit (local CLI) | Hosted AdaptOrch |
+| --- | --- | --- | --- |
+| Runs where | GitHub runner | Your machine or CI | adaptorch.com |
+| API key | None | Free account, 30 receipts/mo, no card | `api-key` input |
+| Sees | Diff structure, secret patterns, test file touch counts | 0 tests run (FAIL), `assert True` / `it.skip` / deleted assertions (HOLD) | Server side runs and verification |
+| Proves code correct | No | No | No |
+
+```bash
+adaptorch audit --cmd "pytest -q" --claim-tests-passed --json
+```
+
+Run it on every Claude Code stop (`.claude/settings.json`):
+
+```json
+{
+  "hooks": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "adaptorch audit --cmd \"pytest -q\" --claim-tests-passed --json" }] }]
+  }
+}
+```
+
+A FAIL or HOLD exits with code 2, so the agent has to fix the test instead of reporting done. Free tier is 30 receipts/mo with no card at [adaptorch.com](https://adaptorch.com). Audit checks that tests ran and were not weakened. It does not prove the code is correct.
+
+---
+
 ## GitHub Code Scanning (SARIF 2.1.0) + Zero-Source Receipt
 
 Publish secret alerts, CI workflow modifications, and zero-test notices directly into the **GitHub Security → Code Scanning** tab and save a deterministic Zero-Source SHA-256 receipt (zero source code, zero stdout, zero secrets):
