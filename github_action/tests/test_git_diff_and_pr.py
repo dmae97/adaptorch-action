@@ -148,6 +148,129 @@ def init_git_repo(root: Path) -> None:
     git("commit", "-m", "initial commit")
 
 
+class ReadOnlyWorkflowTest(unittest.TestCase):
+    """Exercise the starter workflow on real diffs without HTTP fixtures or tokens."""
+
+    GUIDE = (
+        "https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action"
+        "&utm_campaign=pr_checks&utm_content="
+    )
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        init_git_repo(self.repo)
+        self.git("checkout", "-b", "feature")
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+    def run_guard(self, files: dict[str, str], **params: str) -> tuple[int, dict[str, str], str]:
+        for path, data in files.items():
+            target = self.repo / path
+            target.parent.mkdir(exist_ok=True, parents=True)
+            target.write_text(data, encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "sample pull request")
+        outputs = self.root / "outputs"
+        summary = self.root / "summary"
+        outputs.write_text("", encoding="utf-8")
+        summary.write_text("", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("AO_", "GITHUB_"))}
+        env.update({
+            "GITHUB_WORKSPACE": str(self.repo),
+            "GITHUB_OUTPUT": str(outputs),
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "GITHUB_BASE_REF": "main",
+            "GITHUB_REPOSITORY": "example/private-repo",
+            "AO_COMMENT_ON_PR": "false",
+            **params,
+        })
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", str(ACTION)],
+            cwd=self.repo, env=env, capture_output=True, timeout=20, check=False,
+        )
+        return result.returncode, parse_outputs(outputs), summary.read_text(encoding="utf-8")
+
+    def expect_guide(self, body: str, topic: str) -> None:
+        self.assertEqual(body.count("utm_campaign="), 1)
+        self.assertIn(f"({self.GUIDE}{topic}#github-review)", body)
+
+    def test_starter_is_read_only_and_matches_readme(self) -> None:
+        starter = (ROOT / "examples/adaptorch-pr-guard.yml").read_text(encoding="utf-8")
+        self.assertIn(f"```yaml\n{starter}```", (ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("on: [pull_request]", starter)
+        self.assertIn("permissions:\n  contents: read\njobs:", starter)
+        self.assertIn("fetch-depth: 0", starter)
+        self.assertIn("persist-credentials: false", starter)
+        self.assertIn("comment-on-pr: 'false'", starter)
+        self.assertRegex(starter, r"uses: dmae97/adaptorch-action@[0-9a-f]{40}\s")
+        self.assertNotRegex(starter, r"api-key|secrets\.|check-command|pull_request_target")
+
+    def test_warning_strict_gate_and_clean_rerun(self) -> None:
+        code, outputs, body = self.run_guard({"src/billing.py": "PRICE = 21\n"})
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["pr-comment-action"], "disabled")
+        self.assertEqual(outputs["pesco-mode"], "local-lite")
+        self.assertIn("local-check-command=SKIP", outputs["pesco-checks"])
+        self.assertIn("`REVIEW`", body)
+        self.expect_guide(body, "tests")
+        code, outputs, body = self.run_guard(
+            {"src/billing.py": "PRICE = 23\n"}, AO_FAIL_ON_ZERO_TESTS="true",
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(outputs["status"], "FAILED")
+        self.expect_guide(body, "tests")
+        code, outputs, body = self.run_guard({"tests/test_billing.py": "assert price() == 23\n"})
+        self.assertEqual(code, 0)
+        self.assertIn("test-coverage-touch=PASS", outputs["pesco-checks"])
+        self.assertIn("`OK`", body)
+        self.assertNotIn("utm_campaign", body)
+
+    def test_sensitive_file_beats_missing_tests(self) -> None:
+        code, outputs, body = self.run_guard({
+            "src/billing.py": "PRICE = 21\n",
+            "private/.env": "CONFIG=never-in-a-guide\n",
+        })
+        self.assertEqual(code, 1)
+        self.assertEqual(outputs["secret-alerts"], "1")
+        self.assertNotIn("never-in-a-guide", body)
+        self.expect_guide(body, "secret")
+
+    def test_failure_beats_warning(self) -> None:
+        code, outputs, body = self.run_guard(
+            {"src/billing.py": "PRICE = 21\n"},
+            AO_CHECK_COMMAND=f'"{Path(sys.executable).as_posix()}" -c "raise SystemExit(5)"',
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(outputs["check-exit-code"], "5")
+        self.expect_guide(body, "check")
+
+    def test_workflow_review(self) -> None:
+        code, outputs, body = self.run_guard({".github/workflows/ci.yml": "name: example\n"})
+        self.assertEqual(code, 0)
+        self.assertEqual(outputs["ci-files"], "1")
+        self.expect_guide(body, "ci")
+
+    def test_size_gate(self) -> None:
+        code, outputs, body = self.run_guard(
+            {"src/billing.py": "PRICE = 21\n" * 12}, AO_MAX_PR_SIZE="S",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("diff-scope=FAIL", outputs["pesco-checks"])
+        self.expect_guide(body, "size")
+
+    def test_missing_base_has_no_remote_result(self) -> None:
+        code, _, body = self.run_guard({"README.md": "docs\n"}, AO_DIFF_BASE_REF="missing-base")
+        self.assertEqual(code, 1)
+        self.assertNotIn("Remote Evidence", body)
+        self.assertNotIn("missing-base", body)
+        self.expect_guide(body, "docs")
+
+
 class GitDiffAndPRTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -398,7 +521,7 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("without shell operators", proc.stderr)
 
-    def test_audit_link_tracks_test_warnings_and_failures_in_one_sticky_comment(self) -> None:
+    def test_guide_tracks_test_warnings_and_failures_in_one_sticky_comment(self) -> None:
         self._git("checkout", "-b", "feat/zero-test-bridge")
         (self.repo / "src" / "billing.py").write_text("PRICE = 49\n", encoding="utf-8")
         self._git("add", ".")
@@ -411,10 +534,9 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(out["test-files"], "0")
         body = str(self.gh.comments[-1]["body"])
-        self.assertIn("utm_campaign=zero-test-edit", body)
+        self.assertIn("utm_campaign=pr_checks&utm_content=tests", body)
         self.assertIn("cannot tell if assertions were weakened", body)
-        self.assertIn("30 free receipts/mo, no card", body)
-        self.assertIn("does not prove the code is correct", body)
+        self.assertIn("run a focused regression test", body)
         self.assertEqual(body.count("utm_campaign="), 1)
         self.assertEqual(out["pesco-topology"], "SEQUENTIAL_CHECKLIST")
         self.assertEqual(out["pesco-risk"], "MEDIUM")
@@ -430,7 +552,7 @@ class GitDiffAndPRTest(unittest.TestCase):
         )
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("local-check-command=FAIL", result["pesco-checks"])
-        self.assertIn("utm_campaign=check-failed", str(self.gh.comments[0]["body"]))
+        self.assertIn("utm_campaign=pr_checks&utm_content=check", str(self.gh.comments[0]["body"]))
 
         clean, result = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main")
         self.assertEqual(clean.returncode, 0, clean.stderr)

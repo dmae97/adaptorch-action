@@ -83,7 +83,8 @@ def format_pr_guard_markdown(
     receipt_sha256: str = "",
 ) -> str:
     """Render a concise local PESCO-LITE & PR diff guard comment (zero API key mode)."""
-    badge = "ALERT" if blocked else "OK"
+    has_warning = pesco_advice and any(item.status == "WARN" for item in pesco_advice.checks)
+    badge = "ALERT" if blocked else ("REVIEW" if has_warning else "OK")
     if pesco_advice is not None:
         heading = (
             f"### AdaptOrch PESCO-LITE · PR Diff Guard "
@@ -102,7 +103,7 @@ def format_pr_guard_markdown(
     ]
     if pesco_advice is not None:
         lines.extend([
-            f"| Mode | `{pesco_advice.mode}` (zero API key, zero BYOK, 100% local runner) |",
+            f"| Mode | `{pesco_advice.mode}` (structural checks on the runner, no AdaptOrch key) |",
             f"| Review Topology | `{pesco_advice.topology}` |",
             f"| Risk Tier | `{pesco_advice.risk}` |",
         ])
@@ -179,39 +180,45 @@ def format_pr_guard_markdown(
     return "\n".join([*lines, ""])
 
 
-def _pr_guard_bridge_footer(advice: PescoLiteAdvice) -> str:
-    """Emit a concise boundary note only when test or CI checks require review attention."""
-    checks = {item.name: item.status for item in advice.checks}
-    if checks.get("test-coverage-touch") == "WARN":
-        campaign = "zero-test-edit"
-        url = f"https://adaptorch.com/?utm_source=github-action&utm_medium=pr-comment&utm_campaign={campaign}"
-        return (
-            "<sub>This guard checks that tests were touched. "
-            "It cannot tell if assertions were weakened. "
-            f"[adaptorch audit]({url}) catches `assert True`, `it.skip`, and deleted "
-            "assertions locally, and FAILs when 0 tests ran. "
-            "30 free receipts/mo, no card. "
-            "It does not prove the code is correct.</sub>"
-        )
-    elif checks.get("local-check-command") == "FAIL":
-        campaign = "check-failed"
-        boundary = (
-            "This guard reports the local command exit status; "
-            "inspect CI logs and verify fixes before merge."
-        )
-    elif checks.get("ci-workflow-touch") == "WARN":
-        campaign = "ci-workflow-touch"
-        boundary = (
-            "Workflow or action files changed; verify least-privilege permissions "
-            "and commit-SHA pinning before approval."
-        )
-    else:
-        return ""
+GUIDE_URL = (
+    "https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action"
+    "&utm_campaign=pr_checks"
+)
 
-    url = f"https://adaptorch.com/?utm_source=github-action&utm_medium=pr-comment&utm_campaign={campaign}"
+# The URL carries a fixed help topic only. Never interpolate repository or run data.
+_GUARD_HELP = (
+    ("secret-hygiene", "secret",
+     "Review the flagged location privately. Revoke any exposed credential and remove it from the change."),
+    ("local-check-command", "check",
+     "Reproduce the failed command in a trusted checkout and confirm its exit code before merging."),
+    ("diff-integrity", "integrity",
+     "Check the comparison range. Fetch full history or split a diff that exceeds the scan limit."),
+    ("diff-scope", "size",
+     "Split the change into smaller reviews and rerun the guard against each base."),
+    ("ci-workflow-touch", "ci",
+     "Review token permissions, triggers and pinned Action revisions before approving this workflow."),
+    ("test-coverage-touch", "tests",
+     "Review the affected behavior and run a focused regression test. A file count cannot tell if assertions were weakened."),
+)
+
+
+def _pr_guard_bridge_footer(advice: PescoLiteAdvice) -> str:
+    """Offer one next step for the most urgent finding, leaving clean runs quiet."""
+    checks = {item.name: item.status for item in advice.checks}
+    for severity in ("FAIL", "WARN"):
+        for name, topic, hint in _GUARD_HELP:
+            if checks.get(name) == severity:
+                return f"**Next step**  {hint} [GitHub review checklist]({GUIDE_URL}&utm_content={topic}#github-review)"
+    return ""
+
+
+def format_setup_failure() -> str:
+    """No structural result was generated. Never report a remote run or echo user input."""
     return (
-        f"<sub>{boundary} Powered by [AdaptOrch]({url}) "
-        "(Zero-BYOK · host-LLM MCP & hosted verification at [adaptorch.com](https://adaptorch.com)).</sub>"
+        "### AdaptOrch PR Guard · setup failed\n\n"
+        "No report was produced. Check the step error, action inputs and checkout history. "
+        "[Starter workflow](https://github.com/dmae97/adaptorch-action/blob/main/examples/adaptorch-pr-guard.yml) · "
+        f"[GitHub review checklist]({GUIDE_URL}&utm_content=docs#github-review)\n"
     )
 
 

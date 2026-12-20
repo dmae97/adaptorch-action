@@ -46,6 +46,7 @@ from pr_comment import (
     escape_annotation_prop,
     format_pr_guard_markdown,
     format_report_markdown,
+    format_setup_failure,
     post_or_update_pr_comment,
 )
 from receipt import write_zero_source_receipt
@@ -434,7 +435,7 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
     if secret_blocked:
         fail(
             f"Detected {secret_total} potential secret or sensitive-file change(s); "
-            "remove credentials or set fail-on-secrets: false."
+            "inspect flagged changes and remove any exposed credentials."
         )
     if check_failed and check_outcome is not None:
         fail(f"check-command exited with code {check_outcome.exit_code}.")
@@ -657,7 +658,12 @@ def main() -> int:
         )
     finally:
         try:
-            markdown = summary_holder[-1] if summary_holder else format_report_markdown(values)
+            if summary_holder:
+                markdown = summary_holder[-1]
+            elif os.environ.get("AO_API_KEY", "").strip():
+                markdown = format_report_markdown(values)
+            else:
+                markdown = format_setup_failure()
             write_summary(markdown)
         except OSError:
             print("::warning::Could not write the AdaptOrch job summary.", file=sys.stderr)

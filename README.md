@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://adaptorch.com"><strong>adaptorch.com</strong></a>
+  <a href="https://adaptorch.com/ai-pr-review/?utm_source=github&amp;utm_medium=action&amp;utm_campaign=pr_checks&amp;utm_content=docs#github-review"><strong>GitHub review checklist</strong></a>
   ·
   <a href="https://github.com/marketplace/actions/adaptorch-pesco-lite-pr-guard"><strong>GitHub Marketplace</strong></a>
   ·
@@ -34,115 +34,72 @@
   <a href="https://arxiv.org/abs/2602.16873"><img alt="arXiv 2602.16873" src="https://img.shields.io/badge/arXiv-2602.16873-b31b1b?style=flat-square&logo=arxiv&logoColor=white"></a>
 </p>
 
-**AdaptOrch PESCO-LITE PR Guard** (`dmae97/adaptorch-action@v1`) is a **zero-API-key, zero-BYOK, stdlib-only GitHub Action** for pull requests opened by **Claude Code, Cursor, GitHub Copilot, Codex, and human teams**.
+**AdaptOrch PR Guard** is a GitHub Action that flags potential secrets, source edits without test changes, and workflow changes in pull requests. It works on PRs from developers and AI coding agents. The starter workflow reads the diff on your runner and writes to the GitHub Actions job summary. It needs no AdaptOrch account, API key or model provider.
 
-It runs 100% locally on your GitHub runner with zero external calls by default: deterministic **PESCO-LITE review topology advice**, **PR size gating (`XS`–`XL`)**, **secret & sensitive-file blocking** (covering spaces, Unicode paths, lockfiles, and unclosed PEM keys), **CI/workflow supply-chain alerts**, **0-test source-edit detection**, **SARIF 2.1.0 Code Scanning output**, **verifiable Zero-Source execution receipts**, and **one bot-owned sticky PR comment**.
+## Add a read-only pull request check
 
-```text
-Pull Request → Local PESCO-LITE Guard (0 API key · 0 BYOK · stdlib only)
-             → Topology + Risk + 7 Checks + Inline Annotations + SARIF 2.1.0 + Zero-Source Receipt + 1 Sticky PR Comment
-```
-
----
-
-## Quick start (Zero API key · 3 lines)
-
-Add `.github/workflows/adaptorch-pesco-lite.yml` to any public or private repository:
+Save [this workflow](examples/adaptorch-pr-guard.yml) as `.github/workflows/adaptorch-pr-guard.yml`. It uses a [pinned v1.2.0 release](https://github.com/dmae97/adaptorch-action/releases/tag/v1.2.0), full Git history and read-only contents permission.
 
 ```yaml
-name: AdaptOrch PESCO-LITE PR Guard
-on:
-  pull_request:
-
-concurrency:
-  group: adaptorch-pesco-lite-${{ github.ref }}
-  cancel-in-progress: true
-
+name: AdaptOrch PR Guard
+on: [pull_request]
 permissions:
   contents: read
-  pull-requests: write # enables one self-updating sticky PR comment
-
-jobs:
-  pesco-lite:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dmae97/adaptorch-action@v1
-```
-
-> **See it live on a real PR:** [dmae97/Adaptorch-MCP#32](https://github.com/dmae97/Adaptorch-MCP/pull/32)
-
----
-
-## What this guard cannot see
-
-This Action checks structure: diff size, secret patterns, whether test files were touched. It cannot tell if a test was weakened. An agent can change `assert total == 1900` to `assert True`, add `it.skip`, or delete assertions, and every check above still passes. It also cannot tell whether the tests your agent claims passed actually ran.
-
-That is what [adaptorch audit](https://adaptorch.com) is for. It runs on your machine, reads the git diff for tampering signals, and observes the test command exit code. Source code and file paths stay off the server.
-
-|  | PESCO-LITE (this Action) | adaptorch audit (local CLI) | Hosted AdaptOrch |
-| --- | --- | --- | --- |
-| Runs where | GitHub runner | Your machine or CI | adaptorch.com |
-| API key | None | Free account, 30 receipts/mo, no card | `api-key` input |
-| Sees | Diff structure, secret patterns, test file touch counts | 0 tests run (FAIL), `assert True` / `it.skip` / deleted assertions (HOLD) | Server side runs and verification |
-| Proves code correct | No | No | No |
-
-```bash
-adaptorch audit --cmd "pytest -q" --claim-tests-passed --json
-```
-
-Run it on every Claude Code stop (`.claude/settings.json`):
-
-```json
-{
-  "hooks": {
-    "Stop": [{ "hooks": [{ "type": "command", "command": "adaptorch audit --cmd \"pytest -q\" --claim-tests-passed --json" }] }]
-  }
-}
-```
-
-A FAIL or HOLD exits with code 2, so the agent has to fix the test instead of reporting done. Free tier is 30 receipts/mo with no card at [adaptorch.com](https://adaptorch.com). Audit checks that tests ran and were not weakened. It does not prove the code is correct.
-
----
-
-## GitHub Code Scanning (SARIF 2.1.0) + Zero-Source Receipt
-
-Publish secret alerts, CI workflow modifications, and zero-test notices directly into the **GitHub Security → Code Scanning** tab and save a deterministic Zero-Source SHA-256 receipt (zero source code, zero stdout, zero secrets):
-
-```yaml
-name: AdaptOrch PESCO-LITE + SARIF
-on:
-  pull_request:
-
-concurrency:
-  group: adaptorch-sarif-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-  pull-requests: write
-  security-events: write
-
 jobs:
   guard:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - id: pesco
-        uses: dmae97/adaptorch-action@v1
+          persist-credentials: false
+      - uses: dmae97/adaptorch-action@877e349bb33ff952f2b407a1bbd4ae086ded8f5c # v1.2.0
         with:
-          check-command: pytest -q
-          max-pr-size: XL
-          sarif-file: adaptorch-pesco-lite.sarif
+          comment-on-pr: 'false'
+```
+
+1. Enable GitHub Actions and allow the two pinned actions in your repository. The runner needs Git and Python 3.11 or later.
+2. Open a test PR that changes a source file without changing tests. Open **Actions → AdaptOrch PR Guard → Summary** and look for `test-coverage-touch` with status `WARN`. The job can still succeed.
+3. Add a regression test to the same PR. Check that the test file count changes on the next run. Keep your test suite enabled in CI. This starter does not run tests or upload code to AdaptOrch.
+
+[Read the GitHub review checklist](https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=docs#github-review) · [See a sample PR](https://github.com/dmae97/Adaptorch-MCP/pull/32)
+
+## What should I do with a finding?
+
+| Finding | Default behavior | Next step |
+| --- | --- | --- |
+| Potential credential or sensitive file | Fails the job | Inspect privately. Revoke exposed credentials and remove them from the change. |
+| Source edits with no changed tests | Warns | Check relevant behavior and run tests. To require test edits, set `fail-on-zero-tests: 'true'`. |
+| Workflow or Action edit | Warns | Review triggers, permissions and pinned revisions. |
+| Large PR | Advises on review scope | Split the PR or configure a size gate with `max-pr-size`. |
+| Shallow history or a truncated scan | May miss changes | Set `fetch-depth: 0`, check the base ref and split diffs beyond the scan cap. |
+| No local test command | Reports `SKIP` | Run your suite separately or set `check-command` after installing dependencies on a trusted runner. |
+
+**Can it verify that an agent ran tests?** A file count cannot establish that. An optional `check-command` records a process exit code. A zero exit code alone does not show that meaningful tests ran. For a local review of weakened assertions and test execution, see [AdaptOrch CLI and MCP](https://github.com/dmae97/Adaptorch-MCP) or [the next steps after a warning](https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=docs#github-review). None of these checks proves correctness.
+
+**Can I use it on fork PRs?** Keep the starter read-only. For a sticky comment on trusted PRs, grant `pull-requests: write` and change `comment-on-pr` to `'true'`. Comments call the GitHub API and can expose filenames to PR readers. The starter keeps this off. A guide link is a normal hyperlink. The guard sends no click or install events.
+
+**Does it upload the diff?** The starter makes no AdaptOrch API call. Passing `api-key` requests hosted mode. Attaching a sanitized diff to that request requires explicit `include-git-diff: 'true'`. Review exactly what you send before enabling hosted mode.
+
+## Save a SARIF report or a receipt
+
+Add these inputs under the guard step’s `with` block. Use new workspace-relative paths. The files remain on the runner unless you explicitly publish them.
+
+```yaml
+          sarif-file: adaptorch.sarif
           receipt-file: adaptorch-receipt.json
-      - if: always()
-        uses: github/codeql-action/upload-sarif@v3
+```
+
+SARIF includes finding locations. The receipt includes the base ref, commit SHA, structural counts and digests. Its self-digest can detect changes against a trusted copy. It does not authenticate the issuer.
+
+For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file), add `id: prguard` on the guard step next to `uses`. Keep `contents: read`, grant `security-events: write` and add `actions: read` in private repositories. Check fork policies and code scanning availability before enabling this optional upload. This step runs only when the guard produced the report.
+
+```yaml
+      - name: Upload findings to GitHub code scanning
+        if: ${{ !cancelled() && steps.prguard.outputs.sarif-sha256 != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
-          sarif_file: adaptorch-pesco-lite.sarif
+          sarif_file: adaptorch.sarif
 ```
 
 ---
@@ -175,10 +132,10 @@ PESCO-LITE classifies every PR deterministically from open structural signals (d
 ## Security & Zero-BYOK boundary
 
 - **Zero-BYOK (permanently enforced):** Per-request provider inputs (`provider`, `provider-model`, `provider-api-key`) and `X-Provider*` / `X-BYOK*` headers are disabled fail-closed (`byok_removed`). Use keyless local PESCO-LITE mode, pair with your active host LLM via [AdaptOrch MCP](https://github.com/dmae97/Adaptorch-MCP), or use hosted AdaptOrch runs with `api-key` only.
-- **Secret isolation in `check-command`:** Before running `check-command`, AdaptOrch strips `AO_*`, `GITHUB_TOKEN`, `GH_TOKEN`, and Actions runtime tokens from the child environment and executes strictly with `shell=False`.
-- **Fork PRs & `pull_request_target` safety:** On fork PRs triggered by `pull_request`, GitHub issues a read-only `GITHUB_TOKEN`; sticky comments gracefully emit a `::notice::` while Job Summary, inline annotations, and SARIF still work. **Never** run `check-command` on untrusted fork `HEAD` under `pull_request_target`.
+- **`check-command` environment:** Before running `check-command`, AdaptOrch strips `AO_*`, `GITHUB_TOKEN`, `GH_TOKEN`, and Actions runtime tokens from the child environment and executes with `shell=False`. A command can still read the workspace and other environment variables. Run only trusted commands.
+- **Fork PRs & `pull_request_target` safety:** On fork PRs triggered by `pull_request`, GitHub normally issues a read-only `GITHUB_TOKEN`; sticky comments gracefully emit a `::notice::` while Job Summary, inline annotations, and SARIF still work. **Never** run `check-command` on untrusted fork `HEAD` under `pull_request_target`.
 - **Markdown & HTTP hardening:** Untrusted PR filenames are fence-escaped in Markdown tables; sticky-comment updates verify bot authorship (`user.type == "Bot"` or `[bot]`) so external commenters cannot hijack updates; HTTP clients disable ambient proxies, block 3xx redirects, enforce TLS ≥ 1.2, and bound response sizes. Supports GitHub Enterprise Server via `GITHUB_API_URL`.
-- **Zero proprietary engine logic:** Enforced on every commit by `scripts/check_public_boundary.py` (exact file allowlist, Python stdlib-only import wall, Zero-BYOK check, and anti-reversing guards).
+- **Public distribution checks** run on every commit by `scripts/check_public_boundary.py` (exact file allowlist, Python stdlib-only import wall, Zero-BYOK check, and anti-reversing guards).
 - **Honest verification boundary:** PESCO-LITE checks structural diff hygiene and optional command exit codes (`is_correctness_proof: false`); it does not prove semantic correctness.
 
 ---
