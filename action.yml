@@ -1,5 +1,5 @@
 name: AdaptOrch PESCO-LITE PR Guard
-description: 'Zero-API-key PESCO-LITE PR guard for AI coding agents: topology advice, SARIF, secret guard & Zero-Source receipts.'
+description: 'Check pull requests for secret patterns, missing test edits and workflow changes on the runner. No API key required.'
 author: ClassicMate
 branding:
   icon: shield
