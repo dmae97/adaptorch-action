@@ -181,7 +181,7 @@ def format_pr_guard_markdown(
 
 
 GUIDE_URL = (
-    "https://adaptorch.com/github-actions?utm_source=github&utm_medium=action"
+    "https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action"
     "&utm_campaign=pr_checks"
 )
 
@@ -208,7 +208,7 @@ def _pr_guard_bridge_footer(advice: PescoLiteAdvice) -> str:
     for severity in ("FAIL", "WARN"):
         for name, topic, hint in _GUARD_HELP:
             if checks.get(name) == severity:
-                return f"**Next step**  {hint} [PR guard guide]({GUIDE_URL}&utm_content={topic})"
+                return f"**Next step**  {hint} [GitHub review checklist]({GUIDE_URL}&utm_content={topic}#github-review)"
     return ""
 
 
@@ -217,7 +217,8 @@ def format_setup_failure() -> str:
     return (
         "### AdaptOrch PR Guard · setup failed\n\n"
         "No report was produced. Check the step error, action inputs and checkout history. "
-        f"[Setup guide]({GUIDE_URL}&utm_content=docs)\n"
+        "[Starter workflow](https://github.com/dmae97/adaptorch-action/blob/main/examples/adaptorch-pr-guard.yml) · "
+        f"[GitHub review checklist]({GUIDE_URL}&utm_content=docs#github-review)\n"
     )
 
 

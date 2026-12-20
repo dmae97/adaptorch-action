@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://adaptorch.com/github-actions?utm_source=github&amp;utm_medium=action&amp;utm_campaign=pr_checks&amp;utm_content=docs"><strong>GitHub Actions guide</strong></a>
+  <a href="https://adaptorch.com/ai-pr-review/?utm_source=github&amp;utm_medium=action&amp;utm_campaign=pr_checks&amp;utm_content=docs#github-review"><strong>GitHub review checklist</strong></a>
   ·
   <a href="https://github.com/marketplace/actions/adaptorch-pesco-lite-pr-guard"><strong>GitHub Marketplace</strong></a>
   ·
@@ -62,7 +62,7 @@ jobs:
 2. Open a test PR that changes a source file without changing tests. Open **Actions → AdaptOrch PR Guard → Summary** and look for `test-coverage-touch` with status `WARN`. The job can still succeed.
 3. Add a regression test to the same PR. Check that the test file count changes on the next run. Keep your test suite enabled in CI. This starter does not run tests or upload code to AdaptOrch.
 
-[Read the setup guide and review examples](https://adaptorch.com/github-actions?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=docs) · [See a sample PR](https://github.com/dmae97/Adaptorch-MCP/pull/32)
+[Read the GitHub review checklist](https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=docs#github-review) · [See a sample PR](https://github.com/dmae97/Adaptorch-MCP/pull/32)
 
 ## What should I do with a finding?
 
@@ -75,7 +75,7 @@ jobs:
 | Shallow history or a truncated scan | May miss changes | Set `fetch-depth: 0`, check the base ref and split diffs beyond the scan cap. |
 | No local test command | Reports `SKIP` | Run your suite separately or set `check-command` after installing dependencies on a trusted runner. |
 
-**Can it verify that an agent ran tests?** A file count cannot establish that. An optional `check-command` records a process exit code. A zero exit code alone does not show that meaningful tests ran. For a local review of weakened assertions and test execution, see [AdaptOrch CLI and MCP](https://github.com/dmae97/Adaptorch-MCP) or [the next steps after a warning](https://adaptorch.com/github-actions?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=docs). None of these checks proves correctness.
+**Can it verify that an agent ran tests?** A file count cannot establish that. An optional `check-command` records a process exit code. A zero exit code alone does not show that meaningful tests ran. For a local review of weakened assertions and test execution, see [AdaptOrch CLI and MCP](https://github.com/dmae97/Adaptorch-MCP) or [the next steps after a warning](https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=docs#github-review). None of these checks proves correctness.
 
 **Can I use it on fork PRs?** Keep the starter read-only. For a sticky comment on trusted PRs, grant `pull-requests: write` and change `comment-on-pr` to `'true'`. Comments call the GitHub API and can expose filenames to PR readers. The starter keeps this off. A guide link is a normal hyperlink. The guard sends no click or install events.
 

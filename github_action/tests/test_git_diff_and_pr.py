@@ -152,7 +152,7 @@ class ReadOnlyWorkflowTest(unittest.TestCase):
     """Exercise the starter workflow on real diffs without HTTP fixtures or tokens."""
 
     GUIDE = (
-        "https://adaptorch.com/github-actions?utm_source=github&utm_medium=action"
+        "https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action"
         "&utm_campaign=pr_checks&utm_content="
     )
 
@@ -197,7 +197,7 @@ class ReadOnlyWorkflowTest(unittest.TestCase):
 
     def expect_guide(self, body: str, topic: str) -> None:
         self.assertEqual(body.count("utm_campaign="), 1)
-        self.assertIn(f"({self.GUIDE}{topic})", body)
+        self.assertIn(f"({self.GUIDE}{topic}#github-review)", body)
 
     def test_starter_is_read_only_and_matches_readme(self) -> None:
         starter = (ROOT / "examples/adaptorch-pr-guard.yml").read_text(encoding="utf-8")
