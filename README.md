@@ -31,7 +31,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: dmae97/adaptorch-action@b03971bf0d35348b168fc7e35ef63479f9b4a0a3 # v1.2.1
+      - uses: dmae97/adaptorch-action@7a03fec721d72cc0cf0e7aebb62084e3f5755c96 # same code as v1.2.1
         with:
           comment-on-pr: 'false'
 ```
@@ -198,7 +198,7 @@ For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find
 | `pr-size`, `additions`, `deletions` | Size bucket and line counts, without lockfiles and sensitive files |
 | `diff-files`, `test-files`, `ci-files`, `binary-files` | Changed files by role, without lockfiles and sensitive files |
 | `secret-alerts` | Number of credential and sensitive-file alerts |
-| `check-exit-code` | Exit code of `check-command` |
+| `check-exit-code` | Exit code of `check-command`. `124` means that it ran out of time, `127` that the program was not found. |
 | `pr-comment-action` | `created`, `updated`, `skipped` or `disabled` |
 | `sarif-sha256` | SHA-256 of the SARIF file |
 | `receipt-sha256` | The hash stored in the receipt, computed without that field. It is not the SHA-256 of the file. |
