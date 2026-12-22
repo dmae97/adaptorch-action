@@ -654,6 +654,75 @@ class GitDiffAndPRTest(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual((self.repo / "beat").read_text(encoding="utf-8"), last)
 
+    def test_a_process_left_running_does_not_change_the_exit_code(self) -> None:
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        git_diff.CHECK_OUTPUT_GRACE_SECONDS = 1
+        (self.repo / "leave.py").write_text(
+            "import subprocess, sys, tempfile\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'], cwd=tempfile.gettempdir())\n"
+            "sys.exit(int(sys.argv[1]))\n",
+            encoding="utf-8",
+        )
+        for expected in (0, 3):
+            with self.subTest(expected):
+                started = time.monotonic()
+                outcome = git_diff.run_check_command(
+                    self.repo, f"{Path(sys.executable).as_posix()} leave.py {expected}", timeout_seconds=6
+                )
+                self.assertEqual(outcome.exit_code, expected)
+                self.assertLess(time.monotonic() - started, 5)
+
+    def test_rules_see_the_whole_path_in_a_top_level_folder_named_a(self) -> None:
+        self._git("checkout", "-b", "feat/folder-a")
+        for name in ("a/docs/tool.py", "a/gen.py"):
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text("X = 1\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "two source files")
+
+        proc, out = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_COMMENT_ON_PR="false")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("2 source file(s) changed with 0 test files touched", self.summary.read_text(encoding="utf-8"))
+
+        proc, out = self.run_action(
+            AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_COMMENT_ON_PR="false", AO_DIFF_EXCLUDE="a/*"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((out["diff-files"], out["additions"]), ("0", "0"))
+
+    def test_a_binary_file_in_a_folder_with_a_space_is_counted_once(self) -> None:
+        self._git("checkout", "-b", "feat/binary")
+        (self.repo / "a b").mkdir()
+        (self.repo / "a b" / "logo 1.bin").write_bytes(b"\x00\x01")
+        (self.repo / "a b" / "empty file").touch()
+        self._git("add", ".")
+        self._git("commit", "-m", "binary and empty file")
+
+        proc, out = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_COMMENT_ON_PR="false")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out["diff-files"], "2")
+        written = self.summary.read_text(encoding="utf-8")
+        for name in ("a b/logo 1.bin", "a b/empty file"):
+            self.assertIn(f"| `{name}` |", written)
+
+    @unittest.skipIf(os.name == "nt", "Windows does not allow these file names")
+    def test_unusual_file_names_are_counted_once(self) -> None:
+        self._git("checkout", "-b", "feat/names")
+        names = ["notes ", " lead", "bell\a", "back\b", "tab\there", "vt\v", "ff\f", 'say "hi"', "back\\slash", "caf\u00e9 b/x"]
+        for name in names:
+            (self.repo / name).parent.mkdir(exist_ok=True)
+            (self.repo / name).write_text("X = 1\nY = 2\n", encoding="utf-8")
+            (self.repo / f"{name}.bin").write_bytes(b"\x00\x01")
+        self._git("add", ".")
+        self._git("commit", "-m", "unusual names")
+
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        bundle = git_diff.collect_git_diff(self.repo, base_ref="main", max_bytes=100_000)
+        self.assertEqual((bundle.changed_files, bundle.additions), (2 * len(names), 2 * len(names)))
+        for name in names:
+            self.assertIn(f"- {name} (+2/-0)", bundle.stat_text)
+            self.assertIn(f"- {name}.bin (+0/-0)", bundle.stat_text)
+
     def test_zero_api_key_rejects_shell_injection_in_check_command(self) -> None:
         proc, _ = self.run_action(
             AO_API_KEY="",

@@ -29,6 +29,7 @@ MAX_RAW_DIFF_BYTES = 4 * 1024 * 1024
 MAX_CHECK_OUTPUT_BYTES = 16 * 1024 * 1024
 DEFAULT_GIT_TIMEOUT_SECONDS = 30
 DEFAULT_CHECK_TIMEOUT_SECONDS = 300
+CHECK_OUTPUT_GRACE_SECONDS = 10  # @actions/exec waits as long for the output of a command that has ended
 
 GIT_SAFE_CONFIG_ARGS: tuple[str, ...] = (
     "-c",
@@ -300,7 +301,7 @@ def parse_pathspecs(raw: str, *, field_name: str) -> tuple[str, ...]:
 
 
 def _unquote_git_path(raw: str) -> str:
-    text = raw.strip()
+    text = raw.removesuffix("\t")  # Git ends a header name that holds a space with a tab
     if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         inner = text[1:-1]
         out = bytearray()
@@ -315,7 +316,7 @@ def _unquote_git_path(raw: str) -> str:
                         out.append(int(octal, 8))
                         idx += 4
                         continue
-                esc_map = {"n": 10, "r": 13, "t": 9, "\\": 92, '"': 34}
+                esc_map = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, "\\": 92, '"': 34}
                 if nxt in esc_map:
                     out.append(esc_map[nxt])
                     idx += 2
@@ -337,10 +338,9 @@ def _normalize_rel_path(raw: str) -> str:
 
 def _is_sensitive_or_lockfile(rel_path: str, extra_excludes: tuple[str, ...]) -> tuple[bool, bool, bool]:
     """Return (should_exclude, is_sensitive, is_lockfile)."""
-    normalized = _normalize_rel_path(rel_path)
-    name = Path(normalized).name
+    name = Path(rel_path).name
     lower_name = name.lower()
-    lower_path = normalized.lower()
+    lower_path = rel_path.lower()
     if lower_name not in SAFE_ENV_TEMPLATE_NAMES:
         for pattern in SENSITIVE_BASENAME_GLOBS:
             if fnmatch.fnmatch(lower_name, pattern) or fnmatch.fnmatch(lower_path, pattern):
@@ -348,7 +348,7 @@ def _is_sensitive_or_lockfile(rel_path: str, extra_excludes: tuple[str, ...]) ->
     if name in LOCKFILE_BASENAMES:
         return True, False, True
     for pattern in extra_excludes:
-        if fnmatch.fnmatch(normalized, pattern) or fnmatch.fnmatch(name, pattern):
+        if fnmatch.fnmatch(rel_path, pattern) or fnmatch.fnmatch(name, pattern):
             return True, False, False
     return False, False, False
 
@@ -358,12 +358,11 @@ def _classify_file_role(rel_path: str, *, is_binary: bool = False, is_submodule:
         return "submodule"
     if is_binary:
         return "binary"
-    normalized = _normalize_rel_path(rel_path)
-    if CI_WORKFLOW_PATH_RE.search(normalized):
+    if CI_WORKFLOW_PATH_RE.search(rel_path):
         return "ci"
-    if GENERIC_TEST_PATH_RE.search(normalized):
+    if GENERIC_TEST_PATH_RE.search(rel_path):
         return "test"
-    p = Path(normalized)
+    p = Path(rel_path)
     lower_name = p.name.lower()
     lower_parts = tuple(part.lower() for part in p.parts)
     if (
@@ -372,7 +371,7 @@ def _classify_file_role(rel_path: str, *, is_binary: bool = False, is_submodule:
         or (len(lower_parts) >= 2 and lower_parts[0] in {"docs", "doc"})
     ):
         return "docs"
-    if GENERATED_PATH_RE.search(normalized):
+    if GENERATED_PATH_RE.search(rel_path):
         return "generated"
     return "source"
 
@@ -551,19 +550,15 @@ def _pr_size_label(total_lines: int) -> str:
 
 
 def _extract_diff_git_fallback_path(header_line: str) -> str:
+    """Read the path of a section without "---" and "+++" lines, such as a binary or an empty file.
+
+    Both halves of the header name the same file, except in a rename, where a "rename to" line follows.
+    A search for " b/" would cut a path like "a b/logo.png" in two.
+    """
     rest = header_line[len("diff --git ") :]
-    # Fast path for standard unquoted "a/<path> b/<path>" including spaces in path.
-    if rest.startswith("a/") and " b/" in rest:
-        _, _, b_part = rest.rpartition(" b/")
-        if b_part:
-            return _normalize_rel_path("b/" + b_part)
-    try:
-        tokens = shlex.split(rest)
-    except ValueError:
-        tokens = rest.split(" ")
-    if len(tokens) >= 2:
-        return _normalize_rel_path(tokens[-1])
-    return ""
+    middle = len(rest) // 2
+    old, new = (_unquote_git_path(half) for half in (rest[:middle], rest[middle + 1 :]))
+    return new[2:] if old[2:] == new[2:] else ""
 
 
 def _analyze_and_filter_diff(
@@ -666,11 +661,11 @@ def _analyze_and_filter_diff(
         # File headers end at the first hunk. After it, "+++ x" is an added line "++ x".
         if not current_in_hunk:
             if line.startswith("--- "):
-                src = line[4:].strip()
+                src = line[4:]
                 if src != "/dev/null":
                     current_a_path = _normalize_rel_path(src)
             elif line.startswith("+++ "):
-                target = line[4:].strip()
+                target = line[4:]
                 if target != "/dev/null":
                     current_path = _normalize_rel_path(target)
                 elif current_a_path:
@@ -987,15 +982,18 @@ def run_check_command(
         # Reading blocks while the command is quiet, so a thread reads and this one keeps the deadline.
         reader = threading.Thread(target=_hash_output, args=(proc.stdout, digest), daemon=True)
         reader.start()
-        reader.join(timeout_seconds)
         try:
-            if reader.is_alive():
-                raise subprocess.TimeoutExpired(argv, timeout_seconds)
-            exit_code = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            exit_code = proc.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             _kill_process_tree(proc)
             reader.join(1)
             raise
+        # A process that the command left running, such as a test server, can still hold the output.
+        remaining = deadline - time.monotonic()
+        reader.join(max(1, min(CHECK_OUTPUT_GRACE_SECONDS, remaining)))
+        if reader.is_alive():
+            _kill_process_tree(proc)
+            reader.join(1)
     except FileNotFoundError:
         exit_code = 127
         digest.update(f"Executable not found: {argv[0]}".encode())
