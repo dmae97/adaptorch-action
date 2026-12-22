@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -13,6 +14,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTION = ROOT / "github_action" / "main.py"
@@ -671,6 +673,68 @@ class GitDiffAndPRTest(unittest.TestCase):
                 )
                 self.assertEqual(outcome.exit_code, expected)
                 self.assertLess(time.monotonic() - started, 5)
+
+    def test_output_is_hashed_when_a_process_in_its_own_session_holds_it(self) -> None:
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        git_diff.CHECK_OUTPUT_GRACE_SECONDS = 1
+        (self.repo / "leave.py").write_text(
+            "import subprocess, sys, tempfile\n"
+            "sys.stdout.buffer.write(b'done')\n"
+            "sys.stdout.flush()\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'],"
+            " cwd=tempfile.gettempdir(), start_new_session=True)\n",
+            encoding="utf-8",
+        )
+        outcome = git_diff.run_check_command(
+            self.repo, f"{Path(sys.executable).as_posix()} leave.py", timeout_seconds=6
+        )
+        self.assertEqual(outcome.exit_code, 0)
+        self.assertEqual(outcome.stdout_sha256, hashlib.sha256(b"done").hexdigest())
+
+    def test_git_prefix_settings_do_not_change_the_paths(self) -> None:
+        # Git 2.45 and later read these two settings. Older versions ignore them.
+        self._git("config", "diff.srcPrefix", "old/")
+        self._git("config", "diff.dstPrefix", "new/")
+        self._git("checkout", "-b", "feat/prefix")
+        (self.repo / "src" / "billing.py").write_text("PRICE = 21\n", encoding="utf-8")
+        (self.repo / "src" / "extra.py").write_text("X = 1\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "two files")
+
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        bundle = git_diff.collect_git_diff(self.repo, base_ref="main", max_bytes=100_000)
+        self.assertEqual(bundle.changed_files, 2)
+        self.assertIn("- src/billing.py (+1/-1)", bundle.stat_text)
+        self.assertIn("- src/extra.py (+1/-0)", bundle.stat_text)
+
+    def test_a_git_call_that_takes_too_long_gives_a_reason(self) -> None:
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        slow = subprocess.TimeoutExpired("git", 30)
+        for call in (git_diff._run_git, git_diff._run_git_bytes):
+            with self.subTest(call.__name__), mock.patch.object(subprocess, "run", side_effect=slow):
+                with self.assertRaisesRegex(ValueError, "git diff did not finish within 30 seconds"):
+                    call(self.repo, ["diff"])
+
+    def test_a_long_line_of_database_addresses_is_scanned_quickly(self) -> None:
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        rule = dict(git_diff.CREDENTIAL_RULES)["db-uri-password"]
+        self.assertTrue(rule.search(f"postgres://app:{'x' * 1500}@db/app"))
+        started = time.monotonic()
+        self.assertIsNone(rule.search("redis://a:" * 20_000))
+        self.assertLess(time.monotonic() - started, 8)
+
+    def test_the_last_line_of_a_file_with_windows_line_ends_loses_its_carriage_return_too(self) -> None:
+        target = self.repo / "src" / "billing.py"
+        target.write_bytes(b"A = 1\r\nB = 2\r\n")
+        self._git("-c", "core.autocrlf=false", "commit", "-am", "windows line ends")
+        self._git("checkout", "-b", "feat/last-line")
+        target.write_bytes(b"A = 1\r\nB = 3\r\n")
+        self._git("-c", "core.autocrlf=false", "commit", "-am", "edit the last line")
+
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        bundle = git_diff.collect_git_diff(self.repo, base_ref="main", max_bytes=100_000)
+        self.assertIn("+B = 3", bundle.diff_text)
+        self.assertNotIn("\r", bundle.diff_text)
 
     def test_rules_see_the_whole_path_in_a_top_level_folder_named_a(self) -> None:
         self._git("checkout", "-b", "feat/folder-a")

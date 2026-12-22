@@ -182,7 +182,7 @@ CREDENTIAL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gitlab-token", re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b")),
     (
         "db-uri-password",
-        re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:[^@\s]{8,}@"),
+        re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:[^@\s]{8,2048}@"),
     ),
 )
 
@@ -199,7 +199,7 @@ REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bnpm_[0-9A-Za-z]{24,}\b"),
     re.compile(r"\bpypi-[0-9A-Za-z_-]{24,}\b"),
     re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b"),
-    re.compile(r"(\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:)[^@\s]{8,}(@)"),
+    re.compile(r"(\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:)[^@\s]{8,2048}(@)"),
     re.compile(r"(?i)(\bAuthorization\s*:\s*Bearer\s+)[^\s\"']+"),
     re.compile(r"(?i)(\b(?:api[_-]?key|secret|token|password)\s*[=:]\s*[\"']?)[^\s\"']{12,}"),
 )
@@ -376,29 +376,40 @@ def _classify_file_role(rel_path: str, *, is_binary: bool = False, is_submodule:
     return "source"
 
 
+def _git_too_slow(args: list[str]) -> ValueError:
+    advice = "; narrow diff-paths" if args[0] in ("diff", "show") else ""
+    return ValueError(f"git {args[0]} did not finish within {DEFAULT_GIT_TIMEOUT_SECONDS} seconds{advice}.")
+
+
 def _run_git(workspace: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *GIT_SAFE_CONFIG_ARGS, *args],
-        cwd=workspace,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=DEFAULT_GIT_TIMEOUT_SECONDS,
-        shell=False,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            ["git", *GIT_SAFE_CONFIG_ARGS, *args],
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=DEFAULT_GIT_TIMEOUT_SECONDS,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise _git_too_slow(args) from None
 
 
 def _run_git_bytes(workspace: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["git", *GIT_SAFE_CONFIG_ARGS, *args],
-        cwd=workspace,
-        capture_output=True,
-        timeout=DEFAULT_GIT_TIMEOUT_SECONDS,
-        shell=False,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            ["git", *GIT_SAFE_CONFIG_ARGS, *args],
+            cwd=workspace,
+            capture_output=True,
+            timeout=DEFAULT_GIT_TIMEOUT_SECONDS,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise _git_too_slow(args) from None
 
 
 def _ref_exists(workspace: Path, ref: str) -> bool:
@@ -522,7 +533,7 @@ def _resolve_raw_diff(
     include_paths: tuple[str, ...],
 ) -> tuple[str, bool]:
     """Return (raw_unified_diff_bounded, raw_truncated)."""
-    common_flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--unified=3"]
+    common_flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/"]
     tail = ["--", *include_paths] if include_paths else ["--"]
     if range_args:
         cmd = ["diff", *common_flags, *range_args, *tail]
@@ -636,7 +647,7 @@ def _analyze_and_filter_diff(
             )
 
     # splitlines() would also cut a changed line at a form feed or a lone carriage return.
-    for line in re.split(r"\r?\n", raw_diff.removesuffix("\n")):
+    for line in re.split(r"\r?\n", raw_diff.removesuffix("\n").removesuffix("\r")):
         if line.startswith("diff --git "):
             flush()
             current_lines = [line]
@@ -912,7 +923,7 @@ def _hash_output(stream: IO[bytes], digest: hashlib._Hash) -> None:
     """Hash the first bytes of the output and drain the rest, so the command never waits on a full pipe."""
     seen = 0
     with stream:
-        while chunk := stream.read(65_536):
+        while chunk := stream.read1(65_536):  # read() would wait for a full block
             if seen < MAX_CHECK_OUTPUT_BYTES:
                 take = chunk[: MAX_CHECK_OUTPUT_BYTES - seen]
                 digest.update(take)
