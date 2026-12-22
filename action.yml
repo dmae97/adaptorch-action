@@ -1,5 +1,5 @@
 name: AdaptOrch PESCO-LITE PR Guard
-description: 'Check pull requests for secret patterns, missing test edits and workflow changes on the runner. No API key required.'
+description: 'Scan pull requests for likely secrets and credentials, missing tests, removed test lines and workflow changes. No API key.'
 author: ClassicMate
 branding:
   icon: shield

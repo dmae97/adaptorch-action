@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="470" viewBox="0 0 1200 470" role="img" aria-labelledby="title desc">
   <title id="title">A green test suite and a warning on the same pull request</title>
-  <desc id="desc">The pull request changes a comparison from greater-or-equal to greater-than and removes the three lines of the test that would have failed. The unit tests report OK. AdaptOrch PR Guard reports WARN: 1 test file touched but net -3 test lines removed alongside 1 source file.</desc>
+  <desc id="desc">The pull request changes a comparison from greater-or-equal to greater-than and removes the three lines of the test that would have failed. The unit tests report OK. AdaptOrch PR Guard reports WARN: 1 test file touched but net -3 test lines removed alongside 1 source file. The job stays green and the warning is in its summary.</desc>
   <rect width="1200" height="470" rx="18" fill="#f2ede1"/>
   <g font-family="Arial, Helvetica, sans-serif" fill="#1d1c18">
     <g transform="translate(46 44)" stroke="#201c19" fill="none">
@@ -26,17 +26,18 @@
       <text x="44" y="362">-</text>
     </g>
 
-    <text x="676" y="126" font-size="15" font-weight="bold" letter-spacing="1.6" fill="#645c51">WHAT CI REPORTS</text>
+    <text x="676" y="126" font-size="15" font-weight="bold" letter-spacing="1.6" fill="#645c51">WHAT EACH JOB FOUND</text>
     <text x="676" y="176" font-size="23">Unit tests</text>
     <rect x="1050" y="150" width="114" height="38" rx="19" fill="#d8e4d3"/>
     <text x="1107" y="176" text-anchor="middle" font-size="19" font-weight="bold" fill="#155e4b">OK</text>
     <text x="676" y="206" font-size="17" fill="#645c51">Ran 1 test. The one that would fail is gone.</text>
     <path d="M676 234h488" stroke="#ccc2b0" stroke-width="1.5"/>
     <text x="676" y="280" font-size="23">AdaptOrch PR Guard</text>
-    <rect x="1050" y="254" width="114" height="38" rx="19" fill="#a3301f"/>
+    <rect x="1050" y="254" width="114" height="38" rx="19" fill="#8a5a00"/>
     <text x="1107" y="280" text-anchor="middle" font-size="19" font-weight="bold" fill="#fffaf0">WARN</text>
     <text x="676" y="312" font-size="17" fill="#645c51">1 test file(s) touched but net -3 test line(s)</text>
     <text x="676" y="336" font-size="17" fill="#645c51">removed alongside 1 source file(s)</text>
+    <text x="676" y="364" font-size="17" fill="#645c51">The job stays green. The warning is in its summary.</text>
 
     <path d="M36 394h1128" stroke="#ccc2b0" stroke-width="1.5"/>
     <text x="42" y="434" font-size="21" font-weight="bold">Read the diff before you trust the green check.</text>

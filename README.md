@@ -2,15 +2,17 @@
 
 **Your agent's pull request is green. Did it delete the failing test?**
 
-[Add it](#add-it-in-one-file) · [What it misses](#what-it-catches-and-what-it-misses) · [Marketplace](https://github.com/marketplace/actions/adaptorch-pesco-lite-pr-guard) · [Pick the right tool](#pick-the-right-tool) · [Inputs and outputs](#inputs-and-outputs)
+A GitHub Action for people who merge pull requests written by coding agents. It reads the diff on your runner and writes a short report to the job summary. It is free and needs no account, API key or model.
 
-![A pull request changes a comparison and removes the test that would have failed. The unit tests report OK. AdaptOrch PR Guard reports WARN because three test lines were removed next to a source change.](assets/pr-guard-example.svg)
-
-AdaptOrch PR Guard is a GitHub Action that reads the pull request diff on your runner and writes a short report to the job summary.
-
+- It **warns** when a pull request adds or edits source lines while its test files lose more lines than they gain, and when source changes but no test file does. It also warns when a workflow file is edited.
 - It **fails** the job on strings shaped like credentials and on files such as `.env` or `*.pem`.
-- It **warns** when source changes and no test file does, when test files shrink next to a source change, and when a workflow file is edited.
-- It needs no AdaptOrch account, API key or model. It treats pull requests from Claude Code, Codex, Cursor, Copilot and people the same way.
+- It treats pull requests from Claude Code, Codex, Grok Build (formerly Cursor), Copilot and people the same way.
+
+[Add it](#add-it-in-one-file) · [What it misses](#what-it-catches-and-what-it-misses) · [Why not Gitleaks or Danger?](#pick-the-right-tool) · [Block on a warning](#block-on-a-test-warning) · [Inputs, outputs and checks](#inputs-outputs-and-checks) · [Marketplace](https://github.com/marketplace/actions/adaptorch-pesco-lite-pr-guard)
+
+![A pull request changes a comparison and removes the test that would have failed. The unit tests report OK. AdaptOrch PR Guard marks its test check as WARN because three test lines were removed next to a source change. The job stays green.](assets/pr-guard-example.svg)
+
+This pull request changes `>=` to `>` and removes the test for that case. The remaining test passes, so CI is green. The guard warns.
 
 ## Add it in one file
 
@@ -25,7 +27,7 @@ jobs:
   guard:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -34,11 +36,15 @@ jobs:
           comment-on-pr: 'false'
 ```
 
-Open a pull request, then **Actions → AdaptOrch PR Guard → Summary**. The job can only read the repository, and it posts nothing to the pull request. The runner needs Git and Python 3.11 or later. The same file is in [`examples/`](examples/adaptorch-pr-guard.yml).
+Open a pull request, then go to **Actions → AdaptOrch PR Guard** and open the newest run. The report is on its summary page.
+
+The job can only read the repository, and it writes no comment. Credential and workflow findings also appear as annotations on the changed files. The two test warnings appear only in the summary, unless you [turn on the comment](#questions).
+
+Keep `fetch-depth: 0`. With the default shallow checkout the guard has no base to compare with and misses the deleted test. `ubuntu-latest` has everything else. A self-hosted runner needs Git, Python 3.11 or later and runner version 2.327.1 or later. The same file is in [`examples/`](examples/adaptorch-pr-guard.yml).
 
 ## What the report says
 
-These rows come from running v1.2.0 on the pull request in the picture. The full table has seven checks.
+These rows come from running v1.2.0 on the pull request in the picture. The report has [seven checks](#inputs-outputs-and-checks).
 
 | Guard Check | Status | Detail |
 | --- | --- | --- |
@@ -47,19 +53,25 @@ These rows come from running v1.2.0 on the pull request in the picture. The full
 | `test-coverage-touch` | `WARN` | 1 test file(s) touched but net -3 test line(s) removed alongside 1 source file(s) |
 | `ci-workflow-touch` | `PASS` | 0 CI workflow files modified |
 
-A warning leaves the job green. It tells the reviewer where to look first.
+Read the rows, not the title. A warning leaves the job green, and v1.2.0 titles this report `OK` with risk `LOW` because nothing failed.
+
+[Here is a real report](https://github.com/dmae97/Adaptorch-MCP/pull/35#issuecomment-7883508063) from one of our own pull requests, posted as a comment. It warns about size and passes the test check.
+
+The report and some outputs say `PESCO-LITE` or `pesco-`. That is our name for this fixed set of rules. No model is involved.
 
 ## What it catches, and what it misses
 
 | In the diff | Result | What still gets through |
 | --- | --- | --- |
-| A string shaped like a key from AWS, GitHub, Google, Slack, Stripe, npm, PyPI and others, or a file such as `.env`, `*.pem` or `id_rsa` | Job fails | Formats it has no pattern for. It never checks whether a key is live. |
-| Source files changed, no test file changed | Warning | Nothing is said about existing tests that already cover the change. |
-| Source files changed, and test files lost more lines than they gained | Warning | An assertion rewritten in place keeps the line count, so it passes. So does a pull request that only deletes tests. |
-| A workflow, `action.yml` or another CI file changed | Warning | It does not judge whether the edit is safe. |
+| An added string shaped like a key from AWS, GitHub, Google, Slack, Stripe, npm, PyPI and others, or any change to a file such as `.env`, `.npmrc`, `*.pem` or `id_rsa` | Job fails | Formats it has no pattern for, such as an AWS secret access key. It never checks whether a key is live, so example keys in test fixtures fail too. |
+| Source files changed, no test file changed | Warning | It cannot tell whether existing tests already cover the change. |
+| Source lines added or edited, and test files lost more lines than they gained | Warning | A skip marker adds a line, and an assertion rewritten in place keeps the line count, so both pass. So does removing source lines together with their test. A pull request that only deletes tests is not checked. A renamed test file can warn although nothing was lost. |
+| A GitHub workflow, `action.yml`, or a GitLab CI, CircleCI or Jenkins file changed | Warning | It does not judge whether the edit is safe. Other CI files, such as `azure-pipelines.yml`, count as source. |
 | More than 300 changed lines | Warning | |
 
-Any file that is not a test, documentation, CI, generated or binary file counts as source. A pull request that only edits `package.json` will therefore warn too.
+It recognises a test file by its path: a folder named `test`, `tests`, `spec`, `specs` or `__tests__`, or a name like `test_*`, `*_test.*`, `*.test.*` or `*.spec.*`. Other layouts, such as `Foo.Tests/FooTests.cs` or `login.cy.ts`, count as source.
+
+Lockfiles, CI files, documentation, `.txt`, generated and binary files are left out. Everything else counts as source, so a pull request that only edits `package.json` warns too.
 
 The guard matches patterns and counts lines. It does not run your tests, and a clean report does not prove that a change is correct. Keep your test suite as a required check.
 
@@ -67,38 +79,51 @@ The guard matches patterns and counts lines. It does not run your tests, and a c
 
 | You want | Use |
 | --- | --- |
-| Secrets anywhere in your Git history | [TruffleHog](https://github.com/trufflesecurity/trufflehog) or [Gitleaks](https://github.com/gitleaks/gitleaks) |
-| Security problems inside workflow files | [zizmor](https://github.com/zizmorcore/zizmor) or [actionlint](https://github.com/rhysd/actionlint) |
+| Known keys stopped before they reach GitHub | [Push protection](https://docs.github.com/en/code-security/secret-scanning/introduction/about-push-protection), on by default for your pushes to public repositories |
+| Secrets anywhere in your Git history | [TruffleHog](https://github.com/trufflesecurity/trufflehog), or [Gitleaks](https://github.com/gitleaks/gitleaks) and its successor [Betterleaks](https://github.com/betterleaks/betterleaks) |
+| Problems inside workflow files | [zizmor](https://github.com/zizmorcore/zizmor) for security, [actionlint](https://github.com/rhysd/actionlint) for syntax and types |
 | Your team's own pull request rules, written as code | [Danger](https://github.com/danger/danger-js) |
-| To know which assertions your agent's last test run executed | [adaptorch-verify](https://github.com/dmae97/adaptorch-skills), an Agent Skill for Codex, Cursor and Claude Code |
-| A few diff signals from one workflow file, with nothing to sign up for | This Action |
+| A report from your agent on which tests ran and which were skipped | [adaptorch-verify](https://github.com/dmae97/adaptorch-skills), an Agent Skill for Codex, Claude Code and Grok Build |
+| A quick look at each diff for removed tests, credentials and workflow edits, with nothing to sign up for | This Action |
 
-They work side by side. The guard does not replace any of them.
+They work side by side, and the guard does not replace any of them. It is free to use, but it is not open source. The source is public under a [proprietary license](LICENSE).
 
-## Make it stricter
+## Block on a test warning
 
-Add inputs under the guard step's `with`:
+A warning does not fail the job. To fail it on either test warning, add `id: prguard` to the guard step and put this step after it:
+
+```yaml
+      - name: Fail on a test warning
+        if: contains(steps.prguard.outputs.pesco-checks, 'test-coverage-touch=WARN')
+        run: exit 1
+```
+
+This also stops a pull request that changes source without touching a test, even when existing tests cover it. Two inputs under the guard step's `with` block other cases:
 
 ```yaml
           fail-on-zero-tests: 'true'  # source changed and no test file did
           max-pr-size: 'XL'           # more than 800 changed lines
 ```
 
-The deleted-test warning has no strict mode yet.
-
 ## Questions
 
-**Does my diff leave the runner?** Not with the workflow above. It makes no AdaptOrch API call. Hosted mode starts only if you pass `api-key`, and even then the diff is attached only with `include-git-diff: 'true'`.
+**Does it cost anything?** No. GitHub-hosted runners are free for public repositories. In a private repository the job uses your GitHub Actions allowance like any other job.
 
-**Can it verify that an agent ran the tests?** No. A file count cannot show that. The optional `check-command` input runs one command and records its exit code. An exit code of 0 does not show which assertions ran either.
+**Does my diff leave the runner?** No, not with the starter workflow. It makes no AdaptOrch API call. Hosted mode starts only if you pass `api-key`, and even then the diff is attached only with `include-git-diff: 'true'`.
 
-**Does it work on pull requests from forks?** Yes, with the read-only workflow above. Never combine `check-command` with `pull_request_target` on untrusted code.
+**Can it verify that an agent ran the tests?** No. A file count cannot show that. The optional `check-command` input runs one command, records its exit code and fails the job if it is not 0. An exit code of 0 does not show which assertions ran either.
 
-**Can it comment on the pull request?** Yes. Grant `pull-requests: write` and set `comment-on-pr: 'true'`. It keeps one comment up to date. The comment shows file names to everyone who can read the pull request.
+**What if it flags an example key?** There is no allowlist. Set `fail-on-secrets: 'false'` to turn that failure into a warning, or limit the check to other folders with `diff-paths`.
 
-**How long does it take?** The whole job took 4 seconds, checkout included, in [our run of 20 December 2026](https://github.com/dmae97/Adaptorch-MCP/actions/runs/50614127479) on a GitHub-hosted `ubuntu-latest` runner. The guard itself needed about 0.2 seconds for a diff of 78 files and 4,257 changed lines, measured three times in one Linux container.
+**Does it work on pull requests from forks?** Yes, with the read-only starter workflow. Never combine `check-command` with `pull_request_target` on untrusted code.
 
-## Send findings to code scanning, or keep a receipt
+**Can it comment on the pull request?** Yes. Grant `pull-requests: write` and set `comment-on-pr: 'true'`. It keeps one comment up to date. It lists changed files, line counts and the location of any credential match, and everyone who can read the pull request can see it. When a test or workflow check warns, or `check-command` fails, the report ends with a line that links to adaptorch.com.
+
+**How long does it take?** Our four runs on GitHub-hosted runners took 4 to 6 seconds each, checkout included, in a repository with about 150 commits ([latest run](https://github.com/dmae97/Adaptorch-MCP/actions/runs/50614127479), 20 December 2026). Waiting for a runner is not included. A repository with a long history takes longer to check out.
+
+**How do I remove it?** Delete `.github/workflows/adaptorch-pr-guard.yml`. If you made it a required check, remove it from the branch rule first.
+
+## Export the result as SARIF or JSON
 
 <details>
 <summary><strong>SARIF 2.1.0 and JSON receipt</strong></summary>
@@ -110,7 +135,9 @@ Add these inputs under the guard step's `with`. Use new paths inside the workspa
           receipt-file: adaptorch-receipt.json
 ```
 
-SARIF includes finding locations. The receipt holds the base ref, commit SHA, counts and digests, without source code. Its self-digest detects changes against a trusted copy. It does not authenticate the issuer.
+SARIF lists credential findings, workflow edits, source changes without a changed test file, and incomplete diffs, each with a location. The deleted-test, size and module warnings are not in it.
+
+The receipt is a small JSON record of the run: base ref, checked-out commit, counts and digests, without source code. On `pull_request` the commit is GitHub's merge commit. It contains a hash of its own content. If you kept that hash, you can tell whether a copy was changed. It is not signed, so it does not show who made it.
 
 For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file), add `id: prguard` to the guard step, keep `contents: read`, and grant `security-events: write`. Private repositories also need `actions: read`. Check that code scanning is available for your repository and how it treats forks.
 
@@ -124,7 +151,7 @@ For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find
 
 </details>
 
-## Inputs and outputs
+## Inputs, outputs and checks
 
 <details>
 <summary><strong>Inputs</strong></summary>
@@ -135,14 +162,14 @@ For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find
 | `fail-on-zero-tests` | `'false'` | Fail when source files change and no test file does. |
 | `max-pr-size` | `'off'` | Fail at this size or larger: `off`, `S`, `M`, `L` or `XL`. |
 | `comment-on-pr` | `'true'` | Post or update one bot-owned comment. The starter workflow turns this off. |
-| `annotations` | `'true'` | Emit inline `::error` and `::warning` annotations. |
-| `sarif-file` | none | New workspace-relative path for a SARIF 2.1.0 report. Raw secrets are never written. |
+| `annotations` | `'true'` | Show credential findings, workflow edits and shallow clones as annotations. |
+| `sarif-file` | none | New workspace-relative path for a SARIF 2.1.0 report. A credential finding names the file, line and pattern, not the matched text. |
 | `receipt-file` | none | New workspace-relative path for the receipt JSON. |
 | `check-command` | none | One local command, run with `shell=False`, for example `pytest -q`. |
-| `check-timeout-seconds` | `'300'` | Timeout for `check-command`, from `5` to `3600`. |
+| `check-timeout-seconds` | `'300'` | Time limit for `check-command`, from `5` to `3600`. In v1.2.0 a command that prints little or nothing is not stopped, so set `timeout-minutes` on the job as well. |
 | `diff-base-ref` | auto | Base ref. Defaults to `origin/${GITHUB_BASE_REF}`, the event base SHA, or `HEAD~1`. |
-| `diff-paths`, `diff-exclude` | all, built-in | Comma- or newline-separated relative paths and exclude patterns. |
-| `diff-max-bytes` | `'12288'` | Maximum bytes of sanitized diff, from `1024` to `524288`. |
+| `diff-paths`, `diff-exclude` | all, common lockfiles | Comma- or newline-separated relative paths to check, and patterns to leave out of the counts. Excluded files are still scanned for credentials. Files outside `diff-paths` are not. |
+| `diff-max-bytes` | `'12288'` | Maximum bytes of the sanitized diff that is hashed, or sent in hosted mode, from `1024` to `524288`. The checks still read the full diff, up to 4 MiB. |
 | `github-token` | `${{ github.token }}` | Used only for the optional comment. |
 | `api-key` | none | Switches to hosted [AdaptOrch](https://adaptorch.com) runs. Leave it out for the local guard. |
 | `include-git-diff` | `'false'` | *Hosted mode only.* Attach the sanitized diff to the request. |
@@ -158,8 +185,8 @@ For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find
 | Output | Description |
 | --- | --- |
 | `status` | `SUCCEEDED` or `FAILED`, or the server status in hosted mode |
-| `pr-size`, `additions`, `deletions` | Size bucket and line counts |
-| `diff-files`, `test-files`, `ci-files`, `binary-files` | Changed files by role |
+| `pr-size`, `additions`, `deletions` | Size bucket and line counts, without lockfiles and sensitive files |
+| `diff-files`, `test-files`, `ci-files`, `binary-files` | Changed files by role, without lockfiles and sensitive files |
 | `secret-alerts` | Number of credential and sensitive-file alerts |
 | `check-exit-code` | Exit code of `check-command` |
 | `pr-comment-action` | `created`, `updated`, `skipped` or `disabled` |
@@ -177,12 +204,12 @@ For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find
 
 | Check | States | What it looks at |
 | --- | --- | --- |
-| `secret-hygiene` | `PASS` `WARN` `FAIL` | 14 credential patterns and sensitive file names across all changed files, lockfiles included. `.env.example`, `.env.sample` and `.env.template` are allowed. |
-| `diff-scope` | `PASS` `WARN` `FAIL` | Changed lines: `XS` up to 10, `S` up to 100, `M` up to 300, `L` up to 800, `XL` above. `L` and `XL` warn. |
-| `test-coverage-touch` | `PASS` `WARN` `FAIL` `SKIP` | Source changes against changed test files and net removed test lines. Skipped when no source file changed. |
+| `secret-hygiene` | `PASS` `WARN` `FAIL` | 14 credential patterns on added lines, lockfiles included, and any change to a sensitive file, deletion included: `.env` and `.env.*`, key and keystore files, `.npmrc`, `.pypirc`, `.netrc`, `credentials.json`, `service-account*.json`, and YAML, JSON, TOML or INI files with `secrets` or `credentials` in the path. Templates such as `.env.example` are allowed by name, but their added lines are scanned. |
+| `diff-scope` | `PASS` `WARN` `FAIL` | Added plus removed lines, without lockfiles: `XS` up to 10, `S` up to 100, `M` up to 300, `L` up to 800, `XL` above. `L` and `XL` warn. |
+| `test-coverage-touch` | `PASS` `WARN` `FAIL` `SKIP` | Source changes against changed test files, and net removed test lines when source lines were added. Skipped when no source file changed. |
 | `ci-workflow-touch` | `PASS` `WARN` | Edits to `.github/workflows/`, `action.yml`, GitLab CI, CircleCI and Jenkins files. |
-| `module-blast-radius` | `PASS` `WARN` | Distinct top-level code modules. Three or more warn. |
-| `diff-integrity` | `PASS` `WARN` | Shallow clones and raw diffs above the 4 MiB scan cap, where changes may be missed. |
+| `module-blast-radius` | `PASS` `WARN` | Distinct code folders: the first folder of a path, or the second one under `src`, `packages`, `apps`, `lib` and `services`. Three or more warn. |
+| `diff-integrity` | `PASS` `WARN` | Warns when a shallow clone leaves no base to compare with, and when the raw diff is above the 4 MiB scan cap. It does not notice every shallow clone, so use `fetch-depth: 0`. |
 | `local-check-command` | `PASS` `FAIL` `SKIP` | Exit code of `check-command`, if you set one. |
 
 </details>
@@ -195,7 +222,7 @@ The guard also suggests how to review. The suggestion follows fixed rules, with 
 | `pesco-topology` | `pesco-risk` | When | Suggestion |
 | --- | --- | --- | --- |
 | `SINGLE_PASS` | `LOW` | Small diff, at most 3 files and 2 modules, no CI edit, no alert | Review in one pass |
-| `SEQUENTIAL_CHECKLIST` | `MEDIUM` | `M` diff, more than 3 files, a CI edit, or source without a changed test file | Review code and CI first, then tests |
+| `SEQUENTIAL_CHECKLIST` | `MEDIUM` | `M` diff, more than 3 files, a CI edit, or source without a changed test file | Review the code and its tests first, then confirm CI and the test run |
 | `PARALLEL_MODULE_SPLIT` | `MEDIUM` or `HIGH` | `L` diff, or 3 or more modules | Split the review by module |
 | `ESCALATE_GUARD` | `HIGH` or `BLOCKED` | `XL` diff, an alert, or a failed gate | Resolve the finding or split the pull request |
 
@@ -207,8 +234,8 @@ The guard also suggests how to review. The suggestion follows fixed rules, with 
 - `check-command` runs without `AO_*`, `GITHUB_TOKEN`, `GH_TOKEN` and the Actions runtime tokens in its environment. It can still read the workspace and other environment variables. Run only commands you trust.
 - On pull requests from forks, GitHub normally issues a read-only token. The optional comment then turns into a notice, and the job summary still works.
 - File names from the pull request are escaped in Markdown. Comment updates check that the existing comment belongs to a bot.
-- The HTTP client ignores proxy variables, refuses redirects, requires TLS 1.2 or later and limits response sizes. GitHub Enterprise Server works through `GITHUB_API_URL`.
-- The Action uses only the Python standard library. [`scripts/check_public_boundary.py`](scripts/check_public_boundary.py) checks the file list and imports on every commit.
+- The HTTP client ignores proxy variables, refuses redirects, requires TLS 1.2 or later and limits response sizes. Comments go to the server in `GITHUB_API_URL`. We have not tested GitHub Enterprise Server.
+- The Action uses only the Python standard library. [`scripts/check_public_boundary.py`](scripts/check_public_boundary.py) checks the file list and imports in CI, on every pull request and every push to `main`.
 
 </details>
 
@@ -216,10 +243,10 @@ The guard also suggests how to review. The suggestion follows fixed rules, with 
 
 - [adaptorch-skills](https://github.com/dmae97/adaptorch-skills): Agent Skills that ask your coding agent which assertions ran, which were skipped and what is still untested.
 - [Setup guide](https://adaptorch.com/github-actions/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=readme) and [review checklist](https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=readme#github-review) for this Action.
-- [AdaptOrch](https://adaptorch.com/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=readme) is the hosted service for run records. The guard works without it. Its [MCP client](https://github.com/dmae97/Adaptorch-MCP) and [Claude Code plugin](https://github.com/dmae97/adaptorch-claude-plugin) need an account.
+- [AdaptOrch](https://adaptorch.com/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=readme) is the hosted service for run records. The guard works without it. Its [MCP client and Claude Code plugin](https://github.com/dmae97/Adaptorch-MCP) need an account.
 
 Found a pull request it should have flagged? [Open an issue](https://github.com/dmae97/adaptorch-action/issues/new) with a small, redacted diff.
 
 ## License
 
-Proprietary. Copyright ClassicMate. See [LICENSE](LICENSE).
+Proprietary, with public source. Copyright ClassicMate. The files may not be modified or redistributed. See [LICENSE](LICENSE).
