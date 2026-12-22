@@ -9,7 +9,7 @@ inputs:
     description: Optional AdaptOrch API key for hosted remote runs. Omit to run free keyless PESCO-LITE PR Guard, SARIF & Receipt mode.
     required: false
   check-command:
-    description: Optional local check command (shell=False, stripped secret env) in keyless PR Guard mode (e.g. pytest -q, npm test).
+    description: Optional local check command in keyless PR Guard mode, for example pytest -q. It runs without a shell. AO_*, GITHUB_TOKEN, GH_TOKEN and the Actions runtime tokens are not in its environment, other secrets are. Run only commands you trust.
     required: false
   check-timeout-seconds:
     description: Maximum wall-clock timeout in seconds for optional check-command (5 to 3600; default 300).
@@ -20,7 +20,7 @@ inputs:
     required: false
     default: 'true'
   fail-on-zero-tests:
-    description: Fail the workflow when executable source files change with zero test files updated in the PR diff.
+    description: Fail the workflow when source files change and no test file does. Files such as package.json and pyproject.toml count as source.
     required: false
     default: 'false'
   max-pr-size:
@@ -35,20 +35,20 @@ inputs:
     description: Optional new workspace-relative path to write a SARIF 2.1.0 report for GitHub Code Scanning (zero raw secrets).
     required: false
   receipt-file:
-    description: Optional new workspace-relative path to write a verifiable Zero-Source execution receipt JSON (hashes and counts only).
+    description: Optional new workspace-relative path to write a receipt JSON of the run (base ref, commit, check states, counts and hashes, not signed).
     required: false
   include-git-diff:
-    description: When api-key is set, opt-in sanitized git diff collection attached to global_context for remote evaluation.
+    description: When api-key is set, attach the git diff to global_context for remote evaluation. Sensitive files are left out and known credential patterns are replaced; other secrets, such as DB_PASSWORD=, are sent as they are.
     required: false
     default: 'false'
   diff-base-ref:
-    description: Optional git base ref for git diff (defaults to origin/${GITHUB_BASE_REF} on pull_request, event base SHA, or HEAD~1).
+    description: Optional git base ref for git diff, for example origin/release (defaults to origin/${GITHUB_BASE_REF} on pull_request, event base SHA, or HEAD~1, which covers only the changes since the commit before).
     required: false
   diff-paths:
-    description: Optional comma- or newline-separated workspace-relative pathspecs to include in git diff.
+    description: Optional comma- or newline-separated workspace-relative paths to scan. Every check sees only these paths. An entry cannot start with an exclamation mark.
     required: false
   diff-exclude:
-    description: Optional comma- or newline-separated glob patterns to exclude from diff_text (secret scanning still covers hunks).
+    description: Optional comma- or newline-separated glob patterns, such as vendor/*, for files that only the secret check should see. Common lockfiles are always left out of the other checks.
     required: false
   diff-max-bytes:
     description: Maximum UTF-8 bytes of sanitized git diff to attach (1024 to 524288; default 12288 for hosted 16 KiB JSON limit).

@@ -178,8 +178,9 @@ class ReadOnlyWorkflowTest(unittest.TestCase):
             target = self.repo / path
             target.parent.mkdir(exist_ok=True, parents=True)
             target.write_text(data, encoding="utf-8")
-        self.git("add", ".")
-        self.git("commit", "-m", "sample pull request")
+        if files:
+            self.git("add", ".")
+            self.git("commit", "-m", "sample pull request")
         outputs = self.root / "outputs"
         summary = self.root / "summary"
         outputs.write_text("", encoding="utf-8")
@@ -254,11 +255,92 @@ class ReadOnlyWorkflowTest(unittest.TestCase):
         self.assertEqual(outputs["check-exit-code"], "5")
         self.expect_guide(body, "check")
 
-    def test_workflow_review(self) -> None:
-        code, outputs, body = self.run_guard({".github/workflows/ci.yml": "name: example\n"})
+    @unittest.skipIf(os.name == "nt", "Windows has no such file mode")
+    def test_a_check_command_that_cannot_start_leaves_a_report(self) -> None:
+        code, outputs, body = self.run_guard(
+            {"scripts/test.sh": "echo\n", ".env": "A=1\n"}, AO_CHECK_COMMAND="./scripts/test.sh",
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual((outputs["check-exit-code"], outputs["secret-alerts"]), ("126", "1"))
+        self.assertIn("Exited with code 126", body)
+
+    def test_removed_test_lines_are_named_in_the_advice(self) -> None:
+        self.git("checkout", "main")
+        self.run_guard({"tests/test_billing.py": "assert price() == 19\nassert price() > 0\n"})
+        self.git("checkout", "-B", "feature")
+        code, outputs, _ = self.run_guard({
+            "src/billing.py": "PRICE = 21\n", "tests/test_billing.py": "assert price() > 0\n",
+        })
         self.assertEqual(code, 0)
-        self.assertEqual(outputs["ci-files"], "1")
-        self.expect_guide(body, "ci")
+        self.assertIn("test-coverage-touch=WARN", outputs["pesco-checks"])
+        self.assertIn("start with test-coverage-touch", outputs["pesco-reason"])
+        self.assertNotIn("sufficient", outputs["pesco-reason"])
+
+    def test_report_says_when_only_some_paths_were_scanned(self) -> None:
+        _, _, body = self.run_guard({"src/billing.py": "PRICE = 21\n", "deploy/run.sh": "echo\n"})
+        self.assertIn("Full base-to-HEAD diff scanned", body)
+        for paths, count in (("src", 1), ("no-such-folder", 0)):
+            with self.subTest(paths):
+                _, outputs, body = self.run_guard({"src/billing.py": f"PRICE = 3{count}\n"}, AO_DIFF_PATHS=paths)
+                self.assertEqual(outputs["diff-files"], str(count))
+                self.assertIn(f"Only the paths in diff-paths scanned ({count} changed file(s))", body)
+                self.assertNotIn("Full base-to-HEAD", body)
+
+    def test_report_says_so_too_when_the_clone_is_shallow(self) -> None:
+        (self.repo / "src" / "logo.bin").write_bytes(b"\x00\x01")
+        self.run_guard({"src/billing.py": "PRICE = 21\n"})
+        shallow = self.root / "shallow"
+        self.git("clone", "--quiet", "--depth", "1", self.repo.as_uri(), str(shallow))
+        self.repo = shallow
+        _, _, body = self.run_guard({}, AO_DIFF_PATHS="src")
+        self.assertIn(
+            "shallow clone (use actions/checkout fetch-depth: 0); only the paths in diff-paths scanned "
+            "(2 changed file(s)); 1 binary file(s) not read", body,
+        )
+
+    def test_a_run_without_a_base_says_that_it_read_only_the_last_commit(self) -> None:
+        # A merge queue names its base in the event. A manual run has none.
+        self.run_guard({"settings.txt": "token = " + "ghp_" + "a1B2" * 9 + "\n"})
+        code, outputs, body = self.run_guard({"README.md": "docs\n"}, GITHUB_BASE_REF="")
+        self.assertEqual((code, outputs["diff-files"]), (0, "1"))
+        self.assertIn("Only the changes since HEAD~1 scanned", body)
+        self.assertNotIn("Full base-to-HEAD", body)
+        _, _, body = self.run_guard({}, GITHUB_BASE_REF="", AO_DIFF_PATHS="README.md")
+        self.assertIn("Only the paths in diff-paths scanned (1 changed file(s)); only the changes since HEAD~1 scanned", body)
+        base = subprocess.run(["git", "rev-parse", "main"], cwd=self.repo, capture_output=True, text=True, check=True).stdout.strip()
+        event = self.root / "event.json"
+        event.write_text(json.dumps({"merge_group": {"base_sha": base}}), encoding="utf-8")
+        code, outputs, body = self.run_guard({}, GITHUB_BASE_REF="", GITHUB_EVENT_PATH=str(event))
+        self.assertEqual((code, outputs["diff-files"], outputs["secret-alerts"]), (1, "2", "1"))
+        self.assertIn("Full base-to-HEAD diff scanned", body)
+
+    def test_report_counts_the_binary_files_that_were_not_read(self) -> None:
+        # Git takes UTF-16 text for a binary file, so no rule sees its lines.
+        (self.repo / "settings.txt").write_bytes("A = 1\n".encode("utf-16"))
+        code, outputs, body = self.run_guard({"src/billing.py": "PRICE = 21\n"})
+        self.assertEqual((code, outputs["binary-files"]), (0, "1"))
+        self.assertIn("Full base-to-HEAD diff scanned; 1 binary file(s) not read", body)
+
+    def test_a_file_that_is_only_named_tests_counts_as_a_test(self) -> None:
+        # Django creates shop/tests.py. A small npm package has test.js next to index.js.
+        for number, (source, test) in enumerate((("shop/models.py", "shop/tests.py"), ("index.js", "test.js"), ("lib/a.ts", "lib/test.ts")), 1):
+            with self.subTest(test):
+                code, outputs, _ = self.run_guard({source: "A = 1\n", test: "B = 1\nC = 1\n"}, AO_FAIL_ON_ZERO_TESTS="true")
+                self.assertEqual((code, outputs["test-files"]), (0, str(number)))
+        # The page of an app about exams, and a command that runs tests, are source.
+        for name in ("contest.js", "latest.py", "tests.toml", "models/Test.js", "commands/test.py"):
+            with self.subTest(name):
+                self.assertEqual(self.run_guard({name: "A = 1\n"})[1]["test-files"], "3")
+
+    def test_workflow_review(self) -> None:
+        for name in ("workflows/ci.yml", "workflows/secrets-scan.yml", "actions/load-secrets/action.yml"):
+            with self.subTest(name):
+                code, outputs, body = self.run_guard({f".github/{name}": "name: example\n"})
+                self.assertEqual(code, 0)
+                self.assertIn(name, body)
+                self.expect_guide(body, "ci")
+        self.assertEqual(outputs["ci-files"], "3")
+        self.assertEqual(self.run_guard({"config/secrets.yml": "a: 1\n"})[1]["secret-alerts"], "1")
 
     def test_size_gate(self) -> None:
         code, outputs, body = self.run_guard(
@@ -545,6 +627,7 @@ class GitDiffAndPRTest(unittest.TestCase):
         for line_number in range(2, 2 + len(tricky)):
             self.assertIn(f"::error file=src/billing.py,line={line_number},", proc.stdout)
         written = self.summary.read_text(encoding="utf-8")
+        self.assertIn("1 source file(s) changed with 0 test files touched", written)
         written += (self.repo / "guard.sarif").read_text(encoding="utf-8")
         self.assertNotIn(leaked, proc.stdout + proc.stderr + written)
 
@@ -707,13 +790,217 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertIn("- src/billing.py (+1/-1)", bundle.stat_text)
         self.assertIn("- src/extra.py (+1/-0)", bundle.stat_text)
 
+    def test_git_settings_do_not_change_the_result(self) -> None:
+        def link(commit: str) -> None:  # a submodule entry without a checked-out submodule
+            self._git("update-index", "--add", "--cacheinfo", f"160000,{commit * 40},vendor/lib")
+
+        token = "ghp_" + "a1B2" * 9
+        (self.repo / "src" / "old.py").write_text(f"KEY = '{token}'\n" + "X = 1\n" * 30, encoding="utf-8")
+        for name in ("one", "two"):
+            (self.repo / "src" / f"{name}.py").write_text(f"KEY = '{token}'\n" + f"{name} = 1\n" * 30, encoding="utf-8")
+        self._git("add", ".")
+        link("1")
+        self._git("commit", "-m", "a file and a submodule")
+        self._git("checkout", "-b", "feat/settings")
+        self._git("mv", "src/old.py", "src/new.py")
+        for name in ("one", "two"):
+            self._git("mv", f"src/{name}.py", f"src/{name}_moved.py")
+            with (self.repo / "src" / f"{name}_moved.py").open("a", encoding="utf-8") as file:
+                file.write("Y = 2\n")
+        self._git("add", ".")
+        link("2")
+        self._git("commit", "-m", "move the file and update the submodule")
+
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        expected = git_diff.collect_git_diff(self.repo, base_ref="main")
+        self.assertEqual((expected.submodule_files, expected.total_secret_alerts), (1, 0))
+        for name, value in (
+            ("diff.submodule", "log"), ("diff.submodule", "diff"), ("diff.renames", "false"), ("diff.renames", "copies"),
+            ("diff.renameLimit", "1"),
+        ):
+            with self.subTest(f"{name}={value}"):
+                self._git("config", name, value)
+                self.assertEqual(git_diff.collect_git_diff(self.repo, base_ref="main"), expected)
+                self._git("config", "--unset", name)
+
+    def test_the_first_commit_is_read_whatever_the_log_settings_are(self) -> None:
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        with mock.patch.dict(os.environ, {"GITHUB_BASE_REF": "", "GITHUB_EVENT_PATH": ""}):
+            self.assertEqual(git_diff.collect_git_diff(self.repo).changed_files, 1)
+            self._git("config", "log.showRoot", "false")
+            self.assertEqual(git_diff.collect_git_diff(self.repo).changed_files, 1)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in for gpg is a shell script")
+    def test_a_signed_commit_is_read_whatever_the_log_settings_are(self) -> None:
+        gpg = self.root / "gpg"
+        gpg.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "*--verify*) echo 'gpg: Signature made today' >&2; echo '[GNUPG:] GOODSIG 1 Test' ;;\n"
+            "*) cat >/dev/null; { echo; echo '[GNUPG:] SIG_CREATED D'; } >&2; echo '-----BEGIN PGP SIGNATURE-----' ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        gpg.chmod(0o755)
+        self._git("config", "gpg.format", "openpgp")
+        self._git("config", "gpg.program", str(gpg))
+        self._git("commit", "--amend", "-S", "-m", "a signed commit")
+        self._git("config", "log.showSignature", "true")
+        shown = subprocess.run(["git", "show", "--format="], cwd=self.repo, capture_output=True, check=True)
+        self.assertIn(b"Signature made", shown.stdout)
+
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        with mock.patch.dict(os.environ, {"GITHUB_BASE_REF": "", "GITHUB_EVENT_PATH": ""}):
+            self.assertEqual(git_diff.collect_git_diff(self.repo).changed_files, 1)
+
     def test_a_git_call_that_takes_too_long_gives_a_reason(self) -> None:
         git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
         slow = subprocess.TimeoutExpired("git", 30)
         for call in (git_diff._run_git, git_diff._run_git_bytes):
-            with self.subTest(call.__name__), mock.patch.object(subprocess, "run", side_effect=slow):
-                with self.assertRaisesRegex(ValueError, "git diff did not finish within 30 seconds"):
-                    call(self.repo, ["diff"])
+            for name, args in (("diff", ["diff"]), ("show", [*git_diff.GIT_SHOW_ARGS, "HEAD"])):
+                with self.subTest(call=call.__name__, name=name), mock.patch.object(subprocess, "run", side_effect=slow):
+                    with self.assertRaisesRegex(ValueError, f"git {name} did not finish within 30 seconds; narrow"):
+                        call(self.repo, args)
+
+    def test_a_key_next_to_korean_or_chinese_text_is_found_and_redacted(self) -> None:
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        body = "a1B2" * 9
+        keys = {
+            "api-key-sk": f"sk-{body}", "github-token": f"ghp_{body}", "adaptorch-token": f"ado_live_{body}",
+            "aws-access-key": "AKIA" + "Z9" * 8, "google-api-key": f"AIza{body}", "slack-token": f"xoxb-{body}",
+            "stripe-key": f"sk_live_{body}", "groq-api-key": f"gsk_{body}", "hf-token": f"hf_{body}",
+            "npm-token": f"npm_{body}", "pypi-token": f"pypi-{body}", "gitlab-token": f"glpat-{body}",
+            "db-uri-password": f"postgres://app:{body}@db/app",
+        }
+        rules = dict(git_diff.CREDENTIAL_RULES)
+        self.assertEqual(set(rules) - set(keys), {"private-key-header"})
+        for rule, key in keys.items():
+            for text in (f"키{key}입니다", f"密钥{key}。", f"키는 {key} 입니다"):
+                with self.subTest(rule=rule, text=text[:2]):
+                    self.assertTrue(rules[rule].search(text))
+                    self.assertNotIn(body if body in key else key, git_diff.redact_secrets(text, ()))
+        for text in ("\ube44\ubc00\ubc88\ud638password=hunter2hunter2", "\ud5e4\ub354Authorization: Bearer hunter2hunter2"):
+            with self.subTest(text):
+                self.assertNotIn("hunter2", git_diff.redact_secrets(text, ()))
+
+    def test_an_address_that_only_names_a_variable_holds_no_password(self) -> None:
+        rule = dict(_load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py").CREDENTIAL_RULES)["db-uri-password"]
+        for text in (
+            "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}",
+            "postgresql://{self.DB_USER}:{self.DB_PASSWORD}@{self.DB_HOST}/{self.DB_NAME}",
+            "postgres://postgres:${{secrets.PG_PASSWORD}}@localhost/app",
+            "postgres://app:{{db-password}}@db/app",
+            "mysql://${user}:${encodeURIComponent(process.env.DB_PASSWORD)}@db/app",
+            "mongodb+srv://<username>:<password>@cluster0.example.mongodb.net/",
+            "postgresql://postgres:[YOUR-PASSWORD]@db.example.com:5432/postgres",
+            "postgres://$DB_USER:$DB_PASSWORD2@$DB_HOST/app",
+            "mysql://$user:$password@$host/app",
+            "postgres://app:$(DB_PASSWORD)@db/app",
+            "mysql://app:#{db_password}@db/app",
+            "postgresql://%(user)s:%(password)s@%(host)s/app",
+            "redis://app:********@cache/0",
+            "postgres://${process.env.DB_USER!}:${process.env.DB_PASSWORD!}@${process.env.DB_HOST!}/app",
+            'postgres://app:${process.env["DB_PASSWORD"]}@db/app',
+            "mysql://app:${config?.db?.password}@db/app",
+            "postgres://app:${env:DB_PASSWORD}@db/app",
+            "postgres://app:${ssm:/prod/db-password}@db/app",
+            "postgres://app:$env:DB_PASSWORD@db/app",
+            "postgres://%DB_USER%:%DB_PASSWORD%@db/app",
+            "postgresql://USER:PASSWORD@HOST:PORT/DATABASE",
+            "mysql://app:YOUR_PASSWORD@db/app",
+            "redis://localhost:" + "6379/0\u3000\u304a\u554f\u3044\u5408\u308f\u305badmin@example.com",
+        ):
+            with self.subTest(text):
+                self.assertIsNone(rule.search(text))
+        for password in (
+            "hunter2hunter2", "$ecretP4ssw0rd", "abc{def}ghij", "{abc}defghij", "${PW:-hunter22pass}", "${PW-hunter22pass}",
+            "${PW?hunter22pass}", "${PW:?hunter22pass}", "${env:-hunter22pass}", "%3Chunter22%3E", "%Hunter22pass%", "$env:PW!hunter22",
+            "$(x)hunter22", "<abc>defghi", "[abc]defghi", "********a", "%(x)s%(y)s!", 'Xk9"mP2vL8nQ', '"hunter2!hunter2"',
+            "<hunter2hunter2>", "[hunter2hunter2]", "{os.getenv('PW','hunter2hunter2')}", "{{pw|default('hunter2hunter2')}}",
+            "password", "mypassword", "PASSWORD2024",
+        ):
+            with self.subTest(password):
+                self.assertIsNotNone(rule.search(f"postgres://app:{password}@db/app"))
+
+    def test_no_file_of_this_repository_raises_an_alert(self) -> None:
+        # The CI runs the guard on its own pull requests. Split a test text that looks like a credential.
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        for path in ROOT.rglob("*"):
+            name = path.relative_to(ROOT)
+            if path.is_file() and not {".git", "__pycache__"} & set(name.parts):
+                for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").split("\n"), 1):
+                    alerts = [rule for rule, pattern in git_diff.CREDENTIAL_RULES if pattern.search(line)]
+                    self.assertEqual(alerts, [], f"{name}:{number}")
+
+    def test_words_that_only_start_like_a_key_are_not_keys(self) -> None:
+        rules = dict(_load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py").CREDENTIAL_RULES)
+        # scikit-learn writes the first one into every notebook that shows a model.
+        self.assertIsNone(rules["api-key-sk"].search('<label class="sk-' + 'toggleable__label-arrow">'))
+        self.assertIsNone(rules["pypi-token"].search("name: pypi-publish-with-trusted-publishing"))
+        # Words of other languages that end in "sk" after a letter with an accent, the last one in the form that macOS writes.
+        for text in ("Gda\u0144sk-Wrzeszcz-Grunwaldzka-12", "p\u00e5sk-kampanj-2024-erbjudande", "Gdan\u0301sk-Wrzeszcz-Grunwaldzka-12"):
+            with self.subTest(text):
+                self.assertIsNone(rules["api-key-sk"].search(text))
+        for key in ("abcdefgH1" * 4, "FbtulAwq_bAKMnPNNRhUlg", "proj-" + "abcd" * 6, "ant-api03-" + "abcd" * 6, "live-" + "abcd" * 6):
+            with self.subTest(key):
+                self.assertIsNotNone(rules["api-key-sk"].search(f"sk-{key}"))
+        self.assertIsNotNone(rules["pypi-token"].search("pypi-" + "AgEIcHlwaS5vcmc" + "abCD" * 10))
+
+    def test_templates_of_env_files_are_allowed_by_name(self) -> None:
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        for name, sensitive in (
+            (".env.example", False), ("web/.env.local.example", False), (".env.production.sample", False), (".env.dist", False),
+            (".env", True), (".env.local", True), (".env.production", True), (".env.example.local", True), (".env.examples", True),
+        ):
+            with self.subTest(name):
+                self.assertEqual(git_diff._is_sensitive_or_lockfile(name, ())[1], sensitive)
+
+    def test_a_path_cannot_be_left_out_with_an_exclamation_mark(self) -> None:
+        # Git reads it as a file with this name, so the guard would scan nothing and stay green.
+        for value in ("!fixtures", "src\n!src/fixtures/**"):
+            with self.subTest(value):
+                proc, out = self.run_action(
+                    AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_DIFF_PATHS=value, AO_COMMENT_ON_PR="false",
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("diff-paths names the paths to scan and cannot leave one out with '!'", proc.stdout + proc.stderr)
+
+    def test_a_workspace_that_git_does_not_trust_gives_the_reason(self) -> None:
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        empty = self.root / "empty.gitconfig"
+        empty.write_text("", encoding="utf-8")
+        env = {
+            "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_SYSTEM": str(empty),
+        }
+        with mock.patch.dict(os.environ, env):
+            with self.assertRaisesRegex(ValueError, "another user owns it.*safe.directory"):
+                git_diff.collect_git_diff(self.repo, base_ref="main")
+
+    def test_a_missing_git_and_a_missing_base_give_the_reason(self) -> None:
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        with self.assertRaisesRegex(ValueError, "Name a branch as origin/main.*fetch-depth: 0"):
+            git_diff.collect_git_diff(self.repo, base_ref="release")
+        with mock.patch.dict(os.environ, {"PATH": str(self.root)}):
+            with self.assertRaisesRegex(ValueError, "Git was not found on the runner"):
+                git_diff.collect_git_diff(self.repo, base_ref="main")
+
+    def test_a_checkout_of_the_base_branch_is_refused(self) -> None:
+        # pull_request_target checks out the default branch, so nothing of the pull request is in the workspace.
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True, check=True).stdout.strip()
+        with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_SHA": base}):
+            with self.assertRaisesRegex(ValueError, "pull_request_target.*use the pull_request event"):
+                git_diff.collect_git_diff(self.repo, base_ref="main")
+            self._git("checkout", "-b", "feat/of-a-fork")
+            (self.repo / "src" / "billing.py").write_text("PRICE = 21\n", encoding="utf-8")
+            self._git("commit", "-am", "the commit of the pull request")
+            self.assertEqual(git_diff.collect_git_diff(self.repo, base_ref="main").changed_files, 1)
+            # A pull request from the default branch into a release branch has the same commit as its head.
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True, check=True).stdout.strip()
+            event = self.root / "event.json"
+            event.write_text(json.dumps({"pull_request": {"head": {"sha": head}}}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"GITHUB_SHA": head, "GITHUB_EVENT_PATH": str(event)}):
+                self.assertEqual(git_diff.collect_git_diff(self.repo, base_ref="main").changed_files, 1)
 
     def test_a_long_line_of_database_addresses_is_scanned_quickly(self) -> None:
         git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
@@ -768,6 +1055,49 @@ class GitDiffAndPRTest(unittest.TestCase):
         written = self.summary.read_text(encoding="utf-8")
         for name in ("a b/logo 1.bin", "a b/empty file"):
             self.assertIn(f"| `{name}` |", written)
+
+    def test_a_binary_file_that_only_moves_or_gets_a_new_mode_is_not_source(self) -> None:
+        for name in ("manual.pdf", "tool.bin"):
+            (self.repo / name).write_bytes(b"\x00\x01" * 800 + name.encode())
+        self._git("add", ".")
+        self._git("commit", "-m", "two binary files")
+        self._git("checkout", "-b", "feat/move")
+        (self.repo / "tests").mkdir()
+        self._git("mv", "manual.pdf", "tests/manual.pdf")
+        self._git("update-index", "--chmod=+x", "tool.bin")
+        self._git("commit", "-m", "move one and change the mode of the other")
+
+        proc, out = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_COMMENT_ON_PR="false")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("test-coverage-touch=SKIP", out["pesco-checks"])
+        self.assertEqual((out["binary-files"], out["test-files"]), (out["diff-files"], "0"))
+
+    def test_a_binary_file_replaced_by_a_symbolic_link_keeps_the_added_line(self) -> None:
+        (self.repo / "tool").write_bytes(b"\x00\x01" * 800)
+        self._git("add", ".")
+        self._git("commit", "-m", "a binary file")
+        self._git("checkout", "-b", "feat/link")
+        target = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"], cwd=self.repo, input=b"src/app.py", capture_output=True, check=True,
+        ).stdout.decode().strip()
+        self._git("update-index", "--cacheinfo", f"120000,{target},tool")  # works on Windows too
+        self._git("commit", "-m", "replace it by a link")
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        bundle = git_diff.collect_git_diff(self.repo, base_ref="main")
+        self.assertEqual([(s.path, s.additions, s.deletions) for s in bundle.all_files], [("tool", 1, 0)])
+
+    def test_white_space_or_quotes_around_a_sensitive_name_do_not_hide_it(self) -> None:
+        # On Linux a shell script with Windows line ends writes ".env\r".
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        for name in (
+            ".env\r", ".env ", " .env", ".env\u00a0", '".env"', "a/ .env", "deploy/id_rsa ", "prod.pem\r", "app/secrets.yml\r",
+            "'.env'", 'config/".env"', "config/'.npmrc'",
+        ):
+            with self.subTest(name):
+                self.assertEqual(git_diff._is_sensitive_or_lockfile(name, ()), (True, True, False))
+        for name in (".env.example ", 'config/".env.example"', 'docs/"a".md'):
+            with self.subTest(name):
+                self.assertEqual(git_diff._is_sensitive_or_lockfile(name, ()), (False, False, False))
 
     @unittest.skipIf(os.name == "nt", "Windows does not allow these file names")
     def test_unusual_file_names_are_counted_once(self) -> None:

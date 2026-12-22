@@ -20,7 +20,7 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 DEFAULT_DIFF_MAX_BYTES = 12_288
 MIN_DIFF_MAX_BYTES = 1_024
@@ -40,8 +40,11 @@ GIT_SAFE_CONFIG_ARGS: tuple[str, ...] = (
     "diff.mnemonicPrefix=false",
     "-c",
     "core.fsmonitor=false",
+    "-c",
+    "log.showRoot=true",  # or "git show" prints no diff for the first commit
     "--no-pager",
 )
+GIT_SHOW_ARGS: tuple[str, ...] = ("show", "--no-show-signature", "--format=")
 
 GIT_REF_RE = re.compile(r"^[A-Za-z0-9_./~^][A-Za-z0-9_./~^-]{0,127}\Z")
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
@@ -60,6 +63,7 @@ STRIPPED_CHECK_ENV_EXACT = frozenset({
 GENERIC_TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:tests?|__tests__|specs?)/|"
     r"(?:^|/)test_[^/]+$|"
+    r"(?-i:(?:^|/)(?:tests\.py|tests?\.[cm]?[jt]sx?)$)|"  # tests.py of a Django app, test.js next to index.js
     r"(?:_test|\.(?:test|spec))\.[A-Za-z0-9]+$",
     re.IGNORECASE,
 )
@@ -112,14 +116,9 @@ GENERATED_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
-SAFE_ENV_TEMPLATE_NAMES: frozenset[str] = frozenset({
-    ".env.example",
-    ".env.sample",
-    ".env.template",
-    ".env.dist",
-    ".env.schema",
-    ".env.defaults",
-})
+SAFE_ENV_TEMPLATE_RE = re.compile(  # .env.example, and .env.local.example as Next.js projects name it
+    r"\.env(?:\.[a-z0-9_-]+)*\.(?:example|sample|template|dist|schema|defaults)"
+)
 
 SENSITIVE_BASENAME_GLOBS: tuple[str, ...] = (
     ".env",
@@ -166,42 +165,64 @@ LOCKFILE_BASENAMES: frozenset[str] = frozenset({
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE " + r"KEY-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE " + r"KEY-----")
 
+# A database password that is only a variable or a placeholder. A default, as in ${PW:-secret}, can be a real one,
+# and people leave the brackets of a template around a real one: a digit inside <...> or [...] counts as real.
+_NO_PASSWORD = (
+    r"(?:\$\{(?:(?:[\w.$()\['\"\]!]|\?(?=\.)){1,200}|(?:env|ssm|self|opt|param):[\w./][\w./-]{0,200})\}|"
+    r"\$?\{\{[^{}@\s,|]{1,200}\}\}|#?\{[^{}:@\s,|]{1,200}\}|\$\([^()@\s]{1,200}\)|"
+    r"\$(?:[A-Za-z_]{1,200}|[A-Z_][A-Z0-9_]{1,200}|env:\w{1,200})|%\(\w{1,200}\)s|%[A-Z_][A-Z0-9_]{0,200}%|"
+    r"<[^<>@\s0-9]{1,200}>|\[[^\[\]@\s0-9]{1,200}\]|"
+    r"[A-Z_-]{0,40}PASSWORD[A-Z_-]{0,40}|\*{8,200})"
+)
+
+# re.ASCII, or a key that touches a Korean or Chinese letter is not seen. (?a:...) does it for the border alone.
 CREDENTIAL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private-key-header", _PEM_BEGIN_RE),
-    ("api-key-sk", re.compile(r"\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b")),
-    ("github-token", re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}\b")),
-    ("adaptorch-token", re.compile(r"\bado_(?:live|prod)_[A-Za-z0-9_-]{12,}\b")),
-    ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35,}\b")),
-    ("slack-token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b")),
-    ("stripe-key", re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b")),
-    ("groq-api-key", re.compile(r"\bgsk_[0-9A-Za-z]{24,}\b")),
-    ("hf-token", re.compile(r"\bhf_[0-9A-Za-z]{24,}\b")),
-    ("npm-token", re.compile(r"\bnpm_[0-9A-Za-z]{24,}\b")),
-    ("pypi-token", re.compile(r"\bpypi-[0-9A-Za-z_-]{24,}\b")),
-    ("gitlab-token", re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b")),
+    # Without a known prefix there must be a digit or a capital letter. The long class names of scikit-learn, such as
+    # sk-toggleable__label, have none. The range at the start holds letters with accents: a Polish or Swedish word can
+    # end in "sk" after one.
+    (
+        "api-key-sk",
+        re.compile(
+            r"(?<![\w\u00c0-\u036f])sk-(?:proj-|ant-|live-|(?=[a-z_-]{0,60}[A-Z0-9]))[A-Za-z0-9_-]{20,}\b", re.ASCII
+        ),
+    ),
+    ("github-token", re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}\b", re.ASCII)),
+    ("adaptorch-token", re.compile(r"\bado_(?:live|prod)_[A-Za-z0-9_-]{12,}\b", re.ASCII)),
+    ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", re.ASCII)),
+    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35,}\b", re.ASCII)),
+    ("slack-token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b", re.ASCII)),
+    ("stripe-key", re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b", re.ASCII)),
+    ("groq-api-key", re.compile(r"\bgsk_[0-9A-Za-z]{24,}\b", re.ASCII)),
+    ("hf-token", re.compile(r"\bhf_[0-9A-Za-z]{24,}\b", re.ASCII)),
+    ("npm-token", re.compile(r"\bnpm_[0-9A-Za-z]{24,}\b", re.ASCII)),
+    ("pypi-token", re.compile(r"\bpypi-(?=[a-z_-]{0,60}[A-Z0-9])[0-9A-Za-z_-]{24,}\b", re.ASCII)),
+    ("gitlab-token", re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b", re.ASCII)),
     (
         "db-uri-password",
-        re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:[^@\s]{8,2048}@"),
+        re.compile(
+            r"(?a:\b)(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:"
+            rf"(?!{_NO_PASSWORD}@)[^@\s]{{8,2048}}@"
+        ),
     ),
 )
 
 REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bado_(?:live|prod|test|mock)?_?[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35,}\b"),
-    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b"),
-    re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b"),
-    re.compile(r"\bgsk_[0-9A-Za-z]{24,}\b"),
-    re.compile(r"\bhf_[0-9A-Za-z]{24,}\b"),
-    re.compile(r"\bnpm_[0-9A-Za-z]{24,}\b"),
-    re.compile(r"\bpypi-[0-9A-Za-z_-]{24,}\b"),
-    re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b"),
-    re.compile(r"(\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:)[^@\s]{8,2048}(@)"),
-    re.compile(r"(?i)(\bAuthorization\s*:\s*Bearer\s+)[^\s\"']+"),
-    re.compile(r"(?i)(\b(?:api[_-]?key|secret|token|password)\s*[=:]\s*[\"']?)[^\s\"']{12,}"),
+    re.compile(r"\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b", re.ASCII),
+    re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}\b", re.ASCII),
+    re.compile(r"\bado_(?:live|prod|test|mock)?_?[A-Za-z0-9_-]{12,}\b", re.ASCII),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", re.ASCII),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35,}\b", re.ASCII),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b", re.ASCII),
+    re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b", re.ASCII),
+    re.compile(r"\bgsk_[0-9A-Za-z]{24,}\b", re.ASCII),
+    re.compile(r"\bhf_[0-9A-Za-z]{24,}\b", re.ASCII),
+    re.compile(r"\bnpm_[0-9A-Za-z]{24,}\b", re.ASCII),
+    re.compile(r"\bpypi-[0-9A-Za-z_-]{24,}\b", re.ASCII),
+    re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b", re.ASCII),
+    re.compile(r"((?a:\b)(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:)[^@\s]{8,2048}(@)"),
+    re.compile(r"(?i)((?a:\b)Authorization\s*:\s*Bearer\s+)[^\s\"']+"),
+    re.compile(r"(?i)((?a:\b)(?:api[_-]?key|secret|token|password)\s*[=:]\s*[\"']?)[^\s\"']{12,}"),
 )
 
 
@@ -258,6 +279,7 @@ class GitDiffBundle:
     shallow_clone: bool = False
     test_net_deletions: int = 0
     ci_paths: tuple[str, ...] = ()
+    paths_limited: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +312,8 @@ def parse_pathspecs(raw: str, *, field_name: str) -> tuple[str, ...]:
     tokens = [part.strip() for part in re.split(r"[\n,]+", raw) if part.strip()]
     validated: list[str] = []
     for token in tokens:
+        if field_name == "diff-paths" and token.startswith("!"):  # Git would look for a file with this name
+            raise ValueError("diff-paths names the paths to scan and cannot leave one out with '!'.")
         if (
             token.startswith(("-", "/", ":"))
             or "\x00" in token
@@ -339,9 +363,11 @@ def _normalize_rel_path(raw: str) -> str:
 def _is_sensitive_or_lockfile(rel_path: str, extra_excludes: tuple[str, ...]) -> tuple[bool, bool, bool]:
     """Return (should_exclude, is_sensitive, is_lockfile)."""
     name = Path(rel_path).name
-    lower_name = name.lower()
-    lower_path = rel_path.lower()
-    if lower_name not in SAFE_ENV_TEMPLATE_NAMES:
+    # Some names only look different, such as ".env\r" from a script with Windows line ends.
+    lower_path = rel_path.strip().strip('"').lower()
+    lower_name = Path(lower_path).name.strip().strip("\"'").strip()
+    # A workflow such as secrets-scan.yml holds no secrets. The rules for keys still read its added lines.
+    if not SAFE_ENV_TEMPLATE_RE.fullmatch(lower_name) and not CI_WORKFLOW_PATH_RE.search(rel_path):
         for pattern in SENSITIVE_BASENAME_GLOBS:
             if fnmatch.fnmatch(lower_name, pattern) or fnmatch.fnmatch(lower_path, pattern):
                 return True, True, False
@@ -376,6 +402,9 @@ def _classify_file_role(rel_path: str, *, is_binary: bool = False, is_submodule:
     return "source"
 
 
+GIT_MISSING = "Git was not found on the runner. Install it before the actions/checkout step."
+
+
 def _git_too_slow(args: list[str]) -> ValueError:
     advice = "; narrow diff-paths" if args[0] in ("diff", "show") else ""
     return ValueError(f"git {args[0]} did not finish within {DEFAULT_GIT_TIMEOUT_SECONDS} seconds{advice}.")
@@ -394,6 +423,8 @@ def _run_git(workspace: Path, args: list[str]) -> subprocess.CompletedProcess[st
             shell=False,
             check=False,
         )
+    except FileNotFoundError:
+        raise ValueError(GIT_MISSING) from None
     except subprocess.TimeoutExpired:
         raise _git_too_slow(args) from None
 
@@ -408,6 +439,8 @@ def _run_git_bytes(workspace: Path, args: list[str]) -> subprocess.CompletedProc
             shell=False,
             check=False,
         )
+    except FileNotFoundError:
+        raise ValueError(GIT_MISSING) from None
     except subprocess.TimeoutExpired:
         raise _git_too_slow(args) from None
 
@@ -422,16 +455,26 @@ def _is_shallow_repo(workspace: Path) -> bool:
     return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
 
 
-def _event_base_sha() -> str:
-    event_path = os.environ.get("GITHUB_EVENT_PATH", "")
-    if not event_path:
-        return ""
+def _event() -> dict[str, Any]:
+    """The event that started the workflow, or an empty dict."""
     try:
-        payload = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        payload = json.loads(Path(os.environ.get("GITHUB_EVENT_PATH", "")).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return ""
-    if not isinstance(payload, dict):
-        return ""
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _is_base_checkout(head_sha: str) -> bool:
+    """With pull_request_target, GITHUB_SHA is the tip of the default branch, which can also be the head of a release PR."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "pull_request_target" or head_sha != os.environ.get("GITHUB_SHA"):
+        return False
+    pr = _event().get("pull_request")
+    head = pr.get("head") if isinstance(pr, dict) else None
+    return not isinstance(head, dict) or head.get("sha") != head_sha
+
+
+def _event_base_sha() -> str:
+    payload = _event()
     pr = payload.get("pull_request")
     if isinstance(pr, dict):
         base = pr.get("base")
@@ -439,7 +482,8 @@ def _event_base_sha() -> str:
             sha = base.get("sha")
             if isinstance(sha, str) and HEX_SHA_RE.fullmatch(sha) and set(sha) != {"0"}:
                 return sha
-    before = payload.get("before")
+    group = payload.get("merge_group")  # the event of a merge queue
+    before = group.get("base_sha") if isinstance(group, dict) else payload.get("before")
     if isinstance(before, str) and HEX_SHA_RE.fullmatch(before) and set(before) != {"0"}:
         return before
     return ""
@@ -455,8 +499,8 @@ def _resolve_diff_range(
         safe_ref = validate_git_ref(base_ref)
         if not _ref_exists(workspace, safe_ref):
             raise ValueError(
-                "Could not resolve diff-base-ref in git history; "
-                "ensure actions/checkout uses fetch-depth: 0."
+                "Could not resolve diff-base-ref in git history. Name a branch as origin/main, "
+                "and ensure actions/checkout uses fetch-depth: 0."
             )
         mb = _run_git(workspace, ["merge-base", safe_ref, "HEAD"])
         if mb.returncode == 0 and mb.stdout.strip():
@@ -503,7 +547,7 @@ def _collect_numstat(
     if range_args:
         args = ["diff", "--numstat", "-z", "--no-renames", *range_args, *tail]
     else:
-        args = ["show", "--format=", "--numstat", "-z", "--no-renames", "HEAD", *tail]
+        args = [*GIT_SHOW_ARGS, "--numstat", "-z", "--no-renames", "HEAD", *tail]
     proc = _run_git_bytes(workspace, args)
     if proc.returncode != 0 or not proc.stdout:
         return []
@@ -533,12 +577,15 @@ def _resolve_raw_diff(
     include_paths: tuple[str, ...],
 ) -> tuple[str, bool]:
     """Return (raw_unified_diff_bounded, raw_truncated)."""
-    common_flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/"]
+    common_flags = [
+        "--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/",
+        "--find-renames", "-l1000", "--submodule=short",  # or a low diff.renameLimit turns a moved file into new lines
+    ]
     tail = ["--", *include_paths] if include_paths else ["--"]
     if range_args:
         cmd = ["diff", *common_flags, *range_args, *tail]
     else:
-        cmd = ["show", "--format=", *common_flags, "HEAD", *tail]
+        cmd = [*GIT_SHOW_ARGS, *common_flags, "HEAD", *tail]
     proc = _run_git_bytes(workspace, cmd)
     if proc.returncode != 0:
         raise ValueError("Could not read git diff from workspace; check actions/checkout step.")
@@ -717,7 +764,9 @@ def _analyze_and_filter_diff(
             continue
         if exclude:
             continue
-        if rel not in parsed_stats:
+        known = parsed_stats.get(rel)
+        # The diff has no "Binary files" line for one that only moves or gets a new mode.
+        if known is None or (is_bin and not (known.is_binary or known.additions or known.deletions)):
             role = _classify_file_role(rel, is_binary=is_bin, is_submodule=(rel in submodule_paths))
             parsed_stats[rel] = FileStat(
                 path=rel,
@@ -806,7 +855,17 @@ def collect_git_diff(
             f"diff-max-bytes must be between {MIN_DIFF_MAX_BYTES} and {MAX_DIFF_MAX_BYTES}."
         )
     rev_proc = _run_git(workspace, ["rev-parse", "HEAD"])
+    if rev_proc.returncode != 0 and "safe.directory" in rev_proc.stderr:
+        raise ValueError(
+            "Git does not trust the workspace because another user owns it, as in a container job. Run this in an "
+            "earlier step: git config --global --add safe.directory \"$GITHUB_WORKSPACE\""
+        )
     head_sha = rev_proc.stdout.strip() if rev_proc.returncode == 0 else "unknown"
+    if _is_base_checkout(head_sha):
+        raise ValueError(
+            "With pull_request_target the checkout holds the default branch, not the pull request, so there is nothing "
+            "to check. In the workflow, use the pull_request event."
+        )
 
     resolved_base, range_args, shallow_clone = _resolve_diff_range(workspace, base_ref=base_ref)
     numstat_entries = _collect_numstat(
@@ -882,6 +941,7 @@ def collect_git_diff(
         shallow_clone=shallow_clone,
         test_net_deletions=test_net_deletions,
         ci_paths=tuple(item.path for item in ci_items),
+        paths_limited=bool(include_paths),
     )
 
 
@@ -1008,6 +1068,9 @@ def run_check_command(
     except FileNotFoundError:
         exit_code = 127
         digest.update(f"Executable not found: {argv[0]}".encode())
+    except OSError:
+        exit_code = 126  # as in a shell: the file is there, but it cannot run
+        digest.update(f"Could not be started: {argv[0]}".encode())
     except subprocess.TimeoutExpired:
         exit_code = 124
         digest.update(f"Command timed out after {timeout_seconds}s.".encode())
