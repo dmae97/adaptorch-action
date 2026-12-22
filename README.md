@@ -38,6 +38,8 @@ jobs:
 
 Open a pull request, then go to **Actions → AdaptOrch PR Guard** and open the newest run. The report is on its summary page.
 
+No run yet? Look at the merge box of the pull request. By default GitHub holds the run until someone approves it when the pull request comes from Copilot or from a workflow that uses `GITHUB_TOKEN`. It may do the same for a first-time contributor to a public repository. No run starts while the pull request has a merge conflict.
+
 The job can only read the repository, and it writes no comment. Credential and workflow findings also appear as annotations on the changed files. The two test warnings appear only in the summary, unless you [turn on the comment](#questions).
 
 Keep `fetch-depth: 0`. With the default shallow checkout the guard has no base to compare with and misses the deleted test. `ubuntu-latest` has everything else. A self-hosted runner needs Git, Python 3.11 or later and runner version 2.327.1 or later. The same file is in [`examples/`](examples/adaptorch-pr-guard.yml).
@@ -53,7 +55,7 @@ These rows come from running v1.2.0 on the pull request in the picture. The repo
 | `test-coverage-touch` | `WARN` | 1 test file(s) touched but net -3 test line(s) removed alongside 1 source file(s) |
 | `ci-workflow-touch` | `PASS` | 0 CI workflow files modified |
 
-Read the rows, not the title. A warning leaves the job green, and v1.2.0 titles this report `OK` with risk `LOW` because nothing failed.
+Read the rows, not the title. A warning leaves the job green. v1.2.0 titles this report `OK` because nothing failed, and it shows risk `LOW` because a removed test does not raise the risk.
 
 [Here is a real report](https://github.com/dmae97/Adaptorch-MCP/pull/35#issuecomment-7883508063) from one of our own pull requests, posted as a comment. It warns about size and passes the test check.
 
@@ -71,7 +73,7 @@ The report and some outputs say `PESCO-LITE` or `pesco-`. That is our name for t
 
 It recognises a test file by its path: a folder named `test`, `tests`, `spec`, `specs` or `__tests__`, or a name like `test_*`, `*_test.*`, `*.test.*` or `*.spec.*`. Other layouts, such as `Foo.Tests/FooTests.cs` or `login.cy.ts`, count as source.
 
-Lockfiles, CI files, documentation, `.txt`, generated and binary files are left out. Everything else counts as source, so a pull request that only edits `package.json` warns too.
+It leaves out CI files, documentation, `.txt`, binary files, a few generated types such as `*.min.js`, and the lockfiles of npm, pnpm, Yarn, uv, Poetry, Cargo, Go, Bundler and Composer. Everything else counts as source, `bun.lock` and `Pipfile.lock` included, so a pull request that only edits `package.json` warns too.
 
 The guard matches patterns and counts lines. It does not run your tests, and a clean report does not prove that a change is correct. Keep your test suite as a required check.
 
@@ -98,7 +100,9 @@ A warning does not fail the job. To fail it on either test warning, add `id: prg
         run: exit 1
 ```
 
-This also stops a pull request that changes source without touching a test, even when existing tests cover it. Two inputs under the guard step's `with` block other cases:
+This also stops a pull request that changes source without touching a test, even when existing tests cover it.
+
+Two inputs can also fail the job. Add them to the guard step, below `with`. Neither one notices a removed test, so keep the step above for that.
 
 ```yaml
           fail-on-zero-tests: 'true'  # source changed and no test file did
@@ -107,13 +111,13 @@ This also stops a pull request that changes source without touching a test, even
 
 ## Questions
 
-**Does it cost anything?** No. GitHub-hosted runners are free for public repositories. In a private repository the job uses your GitHub Actions allowance like any other job.
+**Does it cost anything?** No. Standard GitHub-hosted runners, such as `ubuntu-latest`, are free for public repositories. In a private repository the job uses your GitHub Actions allowance like any other job.
 
 **Does my diff leave the runner?** No, not with the starter workflow. It makes no AdaptOrch API call. Hosted mode starts only if you pass `api-key`, and even then the diff is attached only with `include-git-diff: 'true'`.
 
 **Can it verify that an agent ran the tests?** No. A file count cannot show that. The optional `check-command` input runs one command, records its exit code and fails the job if it is not 0. An exit code of 0 does not show which assertions ran either.
 
-**What if it flags an example key?** There is no allowlist. Set `fail-on-secrets: 'false'` to turn that failure into a warning, or limit the check to other folders with `diff-paths`.
+**What if it flags an example key?** There is no allowlist. Set `fail-on-secrets: 'false'` to turn that failure into a warning. You can also leave a folder out with `diff-paths`, but that narrows every check. With `diff-paths: src` the guard no longer sees your tests, your workflow files or a `.env` in another folder.
 
 **Does it work on pull requests from forks?** Yes, with the read-only starter workflow. Never combine `check-command` with `pull_request_target` on untrusted code.
 
@@ -137,7 +141,13 @@ Add these inputs under the guard step's `with`. Use new paths inside the workspa
 
 SARIF lists credential findings, workflow edits, source changes without a changed test file, and incomplete diffs, each with a location. The deleted-test, size and module warnings are not in it.
 
-The receipt is a small JSON record of the run: base ref, checked-out commit, counts and digests, without source code. On `pull_request` the commit is GitHub's merge commit. It contains a hash of its own content. If you kept that hash, you can tell whether a copy was changed. It is not signed, so it does not show who made it.
+The receipt is a small JSON record of the run: base ref, checked-out commit, counts and digests, without source code. On `pull_request` the commit is GitHub's merge commit. It is not signed, so it does not show who made it.
+
+The receipt also stores a hash of its own content, which is the `receipt-sha256` output. If you kept that output, this command prints the same value for an unchanged copy:
+
+```sh
+jq -cjS 'del(.receipt_sha256)' adaptorch-receipt.json | sha256sum
+```
 
 For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file), add `id: prguard` to the guard step, keep `contents: read`, and grant `security-events: write`. Private repositories also need `actions: read`. Check that code scanning is available for your repository and how it treats forks.
 
@@ -190,7 +200,8 @@ For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find
 | `secret-alerts` | Number of credential and sensitive-file alerts |
 | `check-exit-code` | Exit code of `check-command` |
 | `pr-comment-action` | `created`, `updated`, `skipped` or `disabled` |
-| `sarif-sha256`, `receipt-sha256` | Digests of the generated files |
+| `sarif-sha256` | SHA-256 of the SARIF file |
+| `receipt-sha256` | The hash stored in the receipt, computed without that field. It is not the SHA-256 of the file. |
 | `diff-sha256`, `diff-bytes`, `diff-truncated` | Digest and size of the sanitized diff |
 | `pesco-checks` | The seven checks and their states on one line |
 | `pesco-topology`, `pesco-risk`, `pesco-reason`, `pesco-plan-json` | Suggested review order, risk tier and the reason for it |
@@ -242,7 +253,7 @@ The guard also suggests how to review. The suggestion follows fixed rules, with 
 ## More from AdaptOrch
 
 - [adaptorch-skills](https://github.com/dmae97/adaptorch-skills): Agent Skills that ask your coding agent which assertions ran, which were skipped and what is still untested.
-- [Setup guide](https://adaptorch.com/github-actions/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=readme) and [review checklist](https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=readme#github-review) for this Action.
+- [Review checklist](https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=readme#github-review) for pull requests from coding agents.
 - [AdaptOrch](https://adaptorch.com/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=readme) is the hosted service for run records. The guard works without it. Its [MCP client and Claude Code plugin](https://github.com/dmae97/Adaptorch-MCP) need an account.
 
 Found a pull request it should have flagged? [Open an issue](https://github.com/dmae97/adaptorch-action/issues/new) with a small, redacted diff.
