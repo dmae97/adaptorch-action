@@ -57,7 +57,7 @@ These rows come from running v1.2.1 on the pull request in the picture. The repo
 
 Read the rows, not only the title. This report is titled `REVIEW` because a check warned, and the job stays green. It shows risk `LOW` because a removed test does not raise the risk.
 
-[Here is a real report](https://github.com/dmae97/Adaptorch-MCP/pull/35#issuecomment-7883508063) from one of our own pull requests, posted as a comment. It warns about size and passes the test check.
+[Here is a real report](https://github.com/dmae97/Adaptorch-MCP/pull/35#issuecomment-7883508063) from one of our own pull requests, posted as a comment by v1.2.0. That version still wrote `OK` in the title when a check warned. The report warns about size and about the number of modules, and it passes the test check.
 
 The report and some outputs say `PESCO-LITE` or `pesco-`. That is our name for this fixed set of rules. No model is involved.
 
@@ -123,7 +123,7 @@ Two inputs can also fail the job. Add them to the guard step, below `with`. Neit
 
 **Can it comment on the pull request?** Yes. Grant `pull-requests: write` and set `comment-on-pr: 'true'`. It keeps one comment up to date. It lists changed files, line counts and the location of any credential match, and everyone who can read the pull request can see it. When a check other than `module-blast-radius` warns or fails, the report ends with one suggested next step and a link to adaptorch.com.
 
-**How long does it take?** Our four runs on GitHub-hosted runners took 4 to 6 seconds each, checkout included, in a repository with about 150 commits ([latest run](https://github.com/dmae97/Adaptorch-MCP/actions/runs/50614127479), 20 December 2026). Waiting for a runner is not included. A repository with a long history takes longer to check out.
+**How long does it take?** Earlier versions of the guard step took 1 or 2 seconds in all 41 pull request runs in two of our repositories, up to 22 December 2026, on GitHub-hosted runners. The whole job depends on the checkout. It took 4 to 7 seconds in a repository with about 140 commits ([a run](https://github.com/dmae97/Adaptorch-MCP/actions/runs/50614127479)) and 20 to 85 seconds in one with about 19,600 commits ([a run](https://github.com/dmae97/omk/actions/runs/50955771993)). Waiting for a runner is not included.
 
 **How do I remove it?** Delete `.github/workflows/adaptorch-pr-guard.yml`. If you made it a required check, remove it from the branch rule first.
 
@@ -176,7 +176,7 @@ For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find
 | `sarif-file` | none | New workspace-relative path for a SARIF 2.1.0 report. A credential finding names the file, line and pattern, not the matched text. |
 | `receipt-file` | none | New workspace-relative path for the receipt JSON. |
 | `check-command` | none | One local command, run with `shell=False`, for example `pytest -q`. |
-| `check-timeout-seconds` | `'300'` | Time limit for `check-command`, from `5` to `3600`. |
+| `check-timeout-seconds` | `'300'` | Time limit for `check-command`, from `5` to `3600`. If the command ends but leaves a process that still holds its output, the guard stops that process after 10 seconds and keeps the command's exit code. |
 | `diff-base-ref` | auto | Base ref. Defaults to `origin/${GITHUB_BASE_REF}`, the event base SHA, or `HEAD~1`. |
 | `diff-paths`, `diff-exclude` | all, common lockfiles | Comma- or newline-separated relative paths to check, and patterns to leave out of the counts. Excluded files are still scanned for credentials. Files outside `diff-paths` are not. |
 | `diff-max-bytes` | `'12288'` | Maximum bytes of the sanitized diff that is hashed, or sent in hosted mode, from `1024` to `524288`. The checks still read the full diff, up to 4 MiB. |
