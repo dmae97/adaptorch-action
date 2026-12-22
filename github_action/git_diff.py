@@ -629,10 +629,12 @@ def _analyze_and_filter_diff(
                 is_binary=current_is_binary,
                 is_submodule=current_is_submodule,
             )
+            # A file replaced by a symbolic link has two sections, one that deletes and one that adds.
+            earlier = parsed_stats.get(effective_path)
             parsed_stats[effective_path] = FileStat(
                 path=effective_path,
-                additions=current_add,
-                deletions=current_del,
+                additions=current_add + (earlier.additions if earlier else 0),
+                deletions=current_del + (earlier.deletions if earlier else 0),
                 is_test=(role == "test"),
                 role=role,
                 is_binary=current_is_binary,
@@ -674,9 +676,9 @@ def _analyze_and_filter_diff(
                 elif current_a_path:
                     current_path = current_a_path
             elif line.startswith("rename to "):
-                current_path = _normalize_rel_path(line[len("rename to ") :])
+                current_path = _unquote_git_path(line[len("rename to ") :])  # no "a/" or "b/" prefix here
             elif line.startswith("rename from "):
-                current_a_path = _normalize_rel_path(line[len("rename from ") :])
+                current_a_path = _unquote_git_path(line[len("rename from ") :])
             elif line.startswith("Binary files ") or line == "GIT binary patch":
                 current_is_binary = True
             elif SUBMODULE_MODE_RE.match(line):
@@ -923,7 +925,10 @@ def _hash_output(stream: IO[bytes], digest: hashlib._Hash) -> None:
 
 
 def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    """Stop the command and everything it started, such as the test runner behind `npm test`."""
+    """Stop the command and its process group, such as the test runner behind `npm test`.
+
+    A child that starts its own group, such as `timeout` inside a script, can outlive it.
+    """
     if os.name == "nt":
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],

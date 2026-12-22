@@ -606,6 +606,54 @@ class GitDiffAndPRTest(unittest.TestCase):
                 self.assertLess(time.monotonic() - started, 7)
                 self.assertEqual(outcome.exit_code, 124)
 
+    def test_a_file_moved_inside_a_folder_named_a_is_counted_once(self) -> None:
+        (self.repo / "a").mkdir()
+        (self.repo / "a" / "x.py").write_text("X = 1\nY = 2\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "base file")
+        self._git("checkout", "-b", "feat/move")
+        self._git("mv", "a/x.py", "a/y.py")
+        self._git("commit", "-m", "move")
+
+        proc, out = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_COMMENT_ON_PR="false")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out["additions"], "0")
+        self.assertNotIn("| `y.py` |", self.summary.read_text(encoding="utf-8"))
+
+    @unittest.skipIf(os.name == "nt", "needs a symbolic link")
+    def test_a_test_file_replaced_by_a_symbolic_link_keeps_its_removed_lines(self) -> None:
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests" / "test_app.py").write_text("def test_app():\n    assert True\n" * 20, encoding="utf-8")
+        (self.repo / "app.py").write_text("X = 1\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "base file")
+        self._git("checkout", "-b", "feat/link")
+        (self.repo / "tests" / "test_app.py").unlink()
+        (self.repo / "tests" / "test_app.py").symlink_to("../app.py")
+        (self.repo / "app.py").write_text("X = 1\nY = 2\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "link")
+
+        proc, out = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_COMMENT_ON_PR="false")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((out["additions"], out["deletions"]), ("2", "40"))
+        self.assertIn("net -39 test line(s) removed", self.summary.read_text(encoding="utf-8"))
+
+    def test_check_command_timeout_stops_the_child_process_too(self) -> None:
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        (self.repo / "beat.py").write_text(
+            "import pathlib, time\nfor n in range(80):\n    pathlib.Path('beat').write_text(str(n))\n    time.sleep(0.1)\n",
+            encoding="utf-8",
+        )
+        code = "import subprocess, sys; subprocess.run([sys.executable, 'beat.py'])"
+        outcome = git_diff.run_check_command(
+            self.repo, f'{Path(sys.executable).as_posix()} -c "{code}"', timeout_seconds=1
+        )
+        self.assertEqual(outcome.exit_code, 124)
+        last = (self.repo / "beat").read_text(encoding="utf-8")
+        time.sleep(0.5)
+        self.assertEqual((self.repo / "beat").read_text(encoding="utf-8"), last)
+
     def test_zero_api_key_rejects_shell_injection_in_check_command(self) -> None:
         proc, _ = self.run_action(
             AO_API_KEY="",
