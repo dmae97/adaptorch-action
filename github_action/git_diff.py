@@ -505,7 +505,8 @@ def _collect_numstat(
         if len(parts) != 3:
             continue
         add_b, del_b, path_b = parts
-        rel = _normalize_rel_path(path_b.decode("utf-8", errors="replace"))
+        # numstat -z prints the plain path, so a leading "a/" or "b/" is a real folder here.
+        rel = path_b.decode("utf-8", errors="replace")
         if not rel:
             continue
         is_bin = add_b == b"-" or del_b == b"-"

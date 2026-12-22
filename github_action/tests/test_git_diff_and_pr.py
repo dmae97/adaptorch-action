@@ -571,6 +571,21 @@ class GitDiffAndPRTest(unittest.TestCase):
         proc, _ = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_COMMENT_ON_PR="false")
         self.assertIn("::error file=src/billing.py,line=1,", proc.stdout)
 
+    def test_files_in_a_top_level_folder_named_a_or_b_are_counted_once(self) -> None:
+        self._git("checkout", "-b", "feat/folder-names")
+        for folder in ("a", "b"):
+            (self.repo / folder).mkdir()
+            (self.repo / folder / "x.py").write_text("X = 1\nY = 2\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "two files")
+
+        proc, out = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_COMMENT_ON_PR="false")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((out["diff-files"], out["additions"]), ("2", "4"))
+        written = self.summary.read_text(encoding="utf-8")
+        for name in ("a/x.py", "b/x.py"):
+            self.assertIn(f"| `{name}` | `+2` | `-0` |", written)
+
     def test_check_command_timeout_stops_a_quiet_command(self) -> None:
         git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
         python = Path(sys.executable).as_posix()
