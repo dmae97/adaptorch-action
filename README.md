@@ -57,7 +57,7 @@ These rows come from running v1.2.0 on the pull request in the picture. The repo
 
 Read the rows, not the title. A warning leaves the job green. v1.2.0 titles this report `OK` because nothing failed, and it shows risk `LOW` because a removed test does not raise the risk.
 
-[Here is a real report](https://github.com/dmae97/Adaptorch-MCP/pull/35#issuecomment-7883508063) from one of our own pull requests, posted as a comment. It warns about size and passes the test check.
+[Here is a real report](https://github.com/dmae97/Adaptorch-MCP/pull/35#issuecomment-7883508063) from one of our own pull requests, posted as a comment. It warns about size and about the number of modules, and it passes the test check.
 
 The report and some outputs say `PESCO-LITE` or `pesco-`. That is our name for this fixed set of rules. No model is involved.
 
@@ -65,15 +65,15 @@ The report and some outputs say `PESCO-LITE` or `pesco-`. That is our name for t
 
 | In the diff | Result | What still gets through |
 | --- | --- | --- |
-| An added string shaped like a key from AWS, GitHub, Google, Slack, Stripe, npm, PyPI and others, or any change to a file such as `.env`, `.npmrc`, `*.pem` or `id_rsa` | Job fails | Formats it has no pattern for, such as an AWS secret access key. It never checks whether a key is live, so example keys in test fixtures fail too. |
+| An added string shaped like a key from AWS, GitHub, Google, Slack, Stripe, npm, PyPI and others, or any change to a file such as `.env`, `.npmrc`, `*.pem` or `id_rsa` | Job fails | Formats it has no pattern for, such as an AWS secret access key. v1.2.0 also misses a key on an added line that itself starts with `++ `, and one after a form feed or a lone carriage return. It never checks whether a key is live, so example keys in test fixtures fail too. |
 | Source files changed, no test file changed | Warning | It cannot tell whether existing tests already cover the change. |
 | Source lines added or edited, and test files lost more lines than they gained | Warning | A skip marker adds a line, and an assertion rewritten in place keeps the line count, so both pass. So does removing source lines together with their test. A pull request that only deletes tests is not checked. A renamed test file can warn although nothing was lost. |
 | A GitHub workflow, `action.yml`, or a GitLab CI, CircleCI or Jenkins file changed | Warning | It does not judge whether the edit is safe. Other CI files, such as `azure-pipelines.yml`, count as source. |
-| More than 300 changed lines | Warning | |
+| More than 300 changed lines | Warning | A moved file counts all its old lines as removed. Moving one long file can warn, and it can trip `max-pr-size`. |
 
 It recognises a test file by its path: a folder named `test`, `tests`, `spec`, `specs` or `__tests__`, or a name like `test_*`, `*_test.*`, `*.test.*` or `*.spec.*`. Other layouts, such as `Foo.Tests/FooTests.cs` or `login.cy.ts`, count as source.
 
-It leaves out CI files, documentation, `.txt`, binary files, a few generated types such as `*.min.js`, and the lockfiles of npm, pnpm, Yarn, uv, Poetry, Cargo, Go, Bundler and Composer. Everything else counts as source, `bun.lock` and `Pipfile.lock` included, so a pull request that only edits `package.json` warns too.
+It leaves out CI files, documentation, `.txt`, binary files, a few generated types such as `*.min.js`, and the lockfiles of npm, pnpm, Yarn, uv, Poetry, Cargo, Go, Bundler and Composer. A file that `.gitattributes` marks as `binary` or `-diff` counts as binary too, so a key or a removed test in it goes unnoticed. Look at any pull request that edits `.gitattributes`. Everything else counts as source, `bun.lock` and `Pipfile.lock` included, so a pull request that only edits `package.json` warns too.
 
 The guard matches patterns and counts lines. It does not run your tests, and a clean report does not prove that a change is correct. Keep your test suite as a required check.
 
@@ -123,7 +123,7 @@ Two inputs can also fail the job. Add them to the guard step, below `with`. Neit
 
 **Can it comment on the pull request?** Yes. Grant `pull-requests: write` and set `comment-on-pr: 'true'`. It keeps one comment up to date. It lists changed files, line counts and the location of any credential match, and everyone who can read the pull request can see it. When a test or workflow check warns, or `check-command` fails, the report ends with a line that links to adaptorch.com.
 
-**How long does it take?** Our four runs on GitHub-hosted runners took 4 to 6 seconds each, checkout included, in a repository with about 150 commits ([latest run](https://github.com/dmae97/Adaptorch-MCP/actions/runs/50614127479), 20 December 2026). Waiting for a runner is not included. A repository with a long history takes longer to check out.
+**How long does it take?** The guard step took 1 or 2 seconds in all of its 41 pull request runs in two of our repositories, up to 22 December 2026, on GitHub-hosted runners. The whole job depends on the checkout. It took 4 to 7 seconds in a repository with about 140 commits ([a run](https://github.com/dmae97/Adaptorch-MCP/actions/runs/50614127479)) and 20 to 85 seconds in one with about 19,600 commits ([a run](https://github.com/dmae97/omk/actions/runs/50955771993)). Waiting for a runner is not included.
 
 **How do I remove it?** Delete `.github/workflows/adaptorch-pr-guard.yml`. If you made it a required check, remove it from the branch rule first.
 
