@@ -513,6 +513,61 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertNotIn(leaked, proc.stdout + proc.stderr + self.summary.read_text(encoding="utf-8"))
         self.assertEqual(len(self.ao.submissions), 0)
 
+    def test_added_lines_that_look_like_headers_or_line_breaks_are_scanned(self) -> None:
+        self._git("checkout", "-b", "feat/tricky-lines")
+        leaked = "sk-" + "proj-" + "secretvalue1234567890abcdef"
+        tricky = [
+            f"++ {leaked}",
+            f"++{leaked}",
+            f"a = 1\r{leaked}",
+            f"\x0c{leaked}",
+            f"\u2028{leaked}",
+            f"Subproject commit {leaked}",
+        ]
+        text = "\n".join(["PRICE = 19", *tricky, ""])
+        (self.repo / "src" / "billing.py").write_bytes(text.encode("utf-8"))
+        self._git("commit", "-am", "accidental leaks")
+
+        proc, out = self.run_action(
+            AO_API_KEY="",
+            AO_DIFF_BASE_REF="main",
+            AO_COMMENT_ON_PR="false",
+            AO_SARIF_FILE="guard.sarif",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(out["diff-files"], "1")
+        self.assertEqual(out["secret-alerts"], str(len(tricky)))
+        for line_number in range(2, 2 + len(tricky)):
+            self.assertIn(f"::error file=src/billing.py,line={line_number},", proc.stdout)
+        written = self.summary.read_text(encoding="utf-8")
+        written += (self.repo / "guard.sarif").read_text(encoding="utf-8")
+        self.assertNotIn(leaked, proc.stdout + proc.stderr + written)
+
+    def test_deleted_comment_is_not_read_as_a_file_name(self) -> None:
+        query = self.repo / "src" / "report.sql"
+        query.write_text("-- old totals\n-- .env\nSELECT 1;\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-m", "add a query")
+        self._git("checkout", "-b", "feat/remove-comments")
+        query.write_text("SELECT 1;\n", encoding="utf-8")
+        self._git("commit", "-am", "remove comments")
+
+        proc, out = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_COMMENT_ON_PR="false")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out["secret-alerts"], "0")
+        self.assertIn("| `src/report.sql` | `+0` | `-2` |", self.summary.read_text(encoding="utf-8"))
+
+    def test_line_number_is_right_when_the_old_file_had_no_final_newline(self) -> None:
+        target = self.repo / "src" / "billing.py"
+        target.write_text("PRICE = 19", encoding="utf-8")
+        self._git("commit", "-am", "drop the final newline")
+        self._git("checkout", "-b", "feat/no-final-newline")
+        target.write_text("LEAK = 'sk-" + "proj-" + "secretvalue1234567890abcdef'\n", encoding="utf-8")
+        self._git("commit", "-am", "accidental leak")
+
+        proc, _ = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_COMMENT_ON_PR="false")
+        self.assertIn("::error file=src/billing.py,line=1,", proc.stdout)
+
     def test_zero_api_key_rejects_shell_injection_in_check_command(self) -> None:
         proc, _ = self.run_action(
             AO_API_KEY="",

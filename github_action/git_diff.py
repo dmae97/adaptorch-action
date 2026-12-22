@@ -41,6 +41,7 @@ GIT_SAFE_CONFIG_ARGS: tuple[str, ...] = (
 GIT_REF_RE = re.compile(r"^[A-Za-z0-9_./~^][A-Za-z0-9_./~^-]{0,127}\Z")
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+SUBMODULE_MODE_RE = re.compile(r"^(?:index \S+|(?:new|deleted) file mode) 160000\Z")
 UNSAFE_SHELL_TOKENS = {";", "&&", "||", "|", ">", ">>", "<", "&"}
 
 STRIPPED_CHECK_ENV_EXACT = frozenset({
@@ -584,6 +585,7 @@ def _analyze_and_filter_diff(
     current_line_no = 0
     current_is_binary = False
     current_is_submodule = False
+    current_in_hunk = False
     current_pending_alerts: list[tuple[int, str]] = []
 
     def record_sensitive(path: str) -> None:
@@ -631,7 +633,8 @@ def _analyze_and_filter_diff(
                 is_binary=current_is_binary,
             )
 
-    for line in raw_diff.splitlines():
+    # splitlines() would also cut a changed line at a form feed or a lone carriage return.
+    for line in re.split(r"\r?\n", raw_diff.removesuffix("\n")):
         if line.startswith("diff --git "):
             flush()
             current_lines = [line]
@@ -642,40 +645,41 @@ def _analyze_and_filter_diff(
             current_line_no = 0
             current_is_binary = False
             current_is_submodule = False
+            current_in_hunk = False
             current_pending_alerts = []
             continue
         if not current_lines:
             continue
         current_lines.append(line)
-        if line.startswith("--- "):
-            src = line[4:].strip()
-            if src != "/dev/null":
-                current_a_path = _normalize_rel_path(src)
-            continue
-        if line.startswith("+++ "):
-            target = line[4:].strip()
-            if target != "/dev/null":
-                current_path = _normalize_rel_path(target)
-            elif current_a_path:
-                current_path = current_a_path
-            continue
-        if line.startswith("rename to "):
-            current_path = _normalize_rel_path(line[len("rename to ") :])
-            continue
-        if line.startswith("rename from "):
-            current_a_path = _normalize_rel_path(line[len("rename from ") :])
-            continue
-        if line.startswith("Binary files ") or line == "GIT binary patch":
-            current_is_binary = True
-            continue
-        if line.startswith("+Subproject commit ") or line.startswith("-Subproject commit "):
-            current_is_submodule = True
-            continue
         hunk = HUNK_RE.match(line)
         if hunk:
+            current_in_hunk = True
             current_line_no = int(hunk.group(1))
             continue
-        if line.startswith("+") and not line.startswith("+++"):
+        # File headers end at the first hunk. After it, "+++ x" is an added line "++ x".
+        if not current_in_hunk:
+            if line.startswith("--- "):
+                src = line[4:].strip()
+                if src != "/dev/null":
+                    current_a_path = _normalize_rel_path(src)
+            elif line.startswith("+++ "):
+                target = line[4:].strip()
+                if target != "/dev/null":
+                    current_path = _normalize_rel_path(target)
+                elif current_a_path:
+                    current_path = current_a_path
+            elif line.startswith("rename to "):
+                current_path = _normalize_rel_path(line[len("rename to ") :])
+            elif line.startswith("rename from "):
+                current_a_path = _normalize_rel_path(line[len("rename from ") :])
+            elif line.startswith("Binary files ") or line == "GIT binary patch":
+                current_is_binary = True
+            elif SUBMODULE_MODE_RE.match(line):
+                current_is_submodule = True
+            continue
+        if current_is_submodule:
+            continue
+        if line.startswith("+"):
             current_add += 1
             added_text = line[1:]
             for rule_name, pattern in CREDENTIAL_RULES:
@@ -683,9 +687,9 @@ def _analyze_and_filter_diff(
                     current_pending_alerts.append((max(1, current_line_no), rule_name))
                     break
             current_line_no += 1
-        elif line.startswith("-") and not line.startswith("---"):
+        elif line.startswith("-"):
             current_del += 1
-        elif current_line_no > 0:
+        elif not line.startswith("\\"):  # "\\ No newline at end of file" is not a line of the file
             current_line_no += 1
 
     flush()
