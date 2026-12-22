@@ -196,7 +196,10 @@ class ReadOnlyWorkflowTest(unittest.TestCase):
         return result.returncode, parse_outputs(outputs), summary.read_text(encoding="utf-8")
 
     def expect_guide(self, body: str, topic: str) -> None:
-        self.assertEqual(body.count("utm_campaign="), 1)
+        self.assertEqual(body.count("utm_campaign="), 2 if topic == "tests" else 1)
+        if topic == "tests":
+            self.assertIn("adaptorch.com/app/signup", body)
+            self.assertIn("30 audit receipts/mo, no card", body)
         self.assertIn(f"({self.GUIDE}{topic}#github-review)", body)
 
     def test_starter_is_read_only_and_matches_readme(self) -> None:
@@ -537,7 +540,8 @@ class GitDiffAndPRTest(unittest.TestCase):
         self.assertIn("utm_campaign=pr_checks&utm_content=tests", body)
         self.assertIn("cannot tell if assertions were weakened", body)
         self.assertIn("run a focused regression test", body)
-        self.assertEqual(body.count("utm_campaign="), 1)
+        self.assertIn("adaptorch.com/app/signup", body)
+        self.assertEqual(body.count("utm_campaign="), 2)
         self.assertEqual(out["pesco-topology"], "SEQUENTIAL_CHECKLIST")
         self.assertEqual(out["pesco-risk"], "MEDIUM")
         self.assertIn("test-coverage-touch=WARN", out["pesco-checks"])
