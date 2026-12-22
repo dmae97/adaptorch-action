@@ -1,5 +1,5 @@
 name: AdaptOrch PESCO-LITE PR Guard
-description: 'Warn when a pull request removes tests, changes source without tests or edits workflows. Fail on likely secrets. No API key.'
+description: 'Warn when source changes without tests or while tests shrink, and on workflow edits. Fail on likely secrets. No API key.'
 author: ClassicMate
 branding:
   icon: shield
