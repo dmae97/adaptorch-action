@@ -18,6 +18,7 @@ ALLOWED = {
     "action.yml",
     "assets/adaptorch-logo.svg",
     "assets/adaptorch-pesco-lite-hero.svg",
+    "assets/pr-guard-example.svg",
     "examples/adaptorch-pr-guard.yml",
     "github_action/git_diff.py",
     "github_action/main.py",
