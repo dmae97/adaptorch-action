@@ -31,7 +31,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: dmae97/adaptorch-action@50b4ade4aaf520efc849e6290cbfec8a948cd77e # v1.2.1
+      - uses: dmae97/adaptorch-action@v1.2.1
         with:
           comment-on-pr: 'false'
 ```
@@ -69,11 +69,11 @@ The report and some outputs say `PESCO-LITE` or `pesco-`. That is our name for t
 | Source files changed, no test file changed | Warning | It cannot tell whether existing tests already cover the change. |
 | Source lines added or edited, and test files lost more lines than they gained | Warning | A skip marker adds a line, and an assertion rewritten in place keeps the line count, so both pass. So does removing source lines together with their test. A pull request that only deletes tests is not checked. A renamed test file can warn although nothing was lost. |
 | A GitHub workflow, `action.yml`, or a GitLab CI, CircleCI or Jenkins file changed | Warning | It does not judge whether the edit is safe. Other CI files, such as `azure-pipelines.yml`, count as source. |
-| More than 300 changed lines | Warning | |
+| More than 300 changed lines | Warning | A moved file counts all its old lines as removed. Moving one long file can warn, and it can trip `max-pr-size`. |
 
 It recognises a test file by its path: a folder named `test`, `tests`, `spec`, `specs` or `__tests__`, or a name like `test_*`, `*_test.*`, `*.test.*` or `*.spec.*`. Other layouts, such as `Foo.Tests/FooTests.cs` or `login.cy.ts`, count as source.
 
-It leaves out CI files, documentation, `.txt`, binary files, a few generated types such as `*.min.js`, and the lockfiles of npm, pnpm, Yarn, uv, Poetry, Cargo, Go, Bundler and Composer. Everything else counts as source, `bun.lock` and `Pipfile.lock` included, so a pull request that only edits `package.json` warns too.
+It leaves out CI files, documentation, `.txt`, binary files, a few generated types such as `*.min.js`, and the lockfiles of npm, pnpm, Yarn, uv, Poetry, Cargo, Go, Bundler and Composer. A file that `.gitattributes` marks as `binary` or `-diff` counts as binary too, so a key or a removed test in it goes unnoticed. Look at any pull request that edits `.gitattributes`. Everything else counts as source, `bun.lock` and `Pipfile.lock` included, so a pull request that only edits `package.json` warns too.
 
 The guard matches patterns and counts lines. It does not run your tests, and a clean report does not prove that a change is correct. Keep your test suite as a required check.
 
@@ -216,7 +216,7 @@ For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find
 | Check | States | What it looks at |
 | --- | --- | --- |
 | `secret-hygiene` | `PASS` `WARN` `FAIL` | 14 credential patterns on added lines, lockfiles included, and any change to a sensitive file, deletion included: `.env` and `.env.*`, key and keystore files, `.npmrc`, `.pypirc`, `.netrc`, `credentials.json`, `service-account*.json`, and YAML, JSON, TOML or INI files with `secrets` or `credentials` in the path. Templates such as `.env.example` are allowed by name, but their added lines are scanned. |
-| `diff-scope` | `PASS` `WARN` `FAIL` | Added plus removed lines, without lockfiles: `XS` up to 10, `S` up to 100, `M` up to 300, `L` up to 800, `XL` above. `L` and `XL` warn. |
+| `diff-scope` | `PASS` `WARN` `FAIL` | Added plus removed lines, without lockfiles. A moved file counts its old lines as removed. Sizes: `XS` up to 10, `S` up to 100, `M` up to 300, `L` up to 800, `XL` above. `L` and `XL` warn. |
 | `test-coverage-touch` | `PASS` `WARN` `FAIL` `SKIP` | Source changes against changed test files, and net removed test lines when source lines were added. Skipped when no source file changed. |
 | `ci-workflow-touch` | `PASS` `WARN` | Edits to `.github/workflows/`, `action.yml`, GitLab CI, CircleCI and Jenkins files. |
 | `module-blast-radius` | `PASS` `WARN` | Distinct code folders: the first folder of a path, or the second one under `src`, `packages`, `apps`, `lib` and `services`. Three or more warn. |

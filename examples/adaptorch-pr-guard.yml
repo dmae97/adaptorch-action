@@ -10,6 +10,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: dmae97/adaptorch-action@50b4ade4aaf520efc849e6290cbfec8a948cd77e # v1.2.1
+      - uses: dmae97/adaptorch-action@v1.2.1
         with:
           comment-on-pr: 'false'
