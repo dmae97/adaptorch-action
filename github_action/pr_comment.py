@@ -208,7 +208,15 @@ def _pr_guard_bridge_footer(advice: PescoLiteAdvice) -> str:
     for severity in ("FAIL", "WARN"):
         for name, topic, hint in _GUARD_HELP:
             if checks.get(name) == severity:
-                return f"**Next step**  {hint} [GitHub review checklist]({GUIDE_URL}&utm_content={topic}#github-review)"
+                line = f"**Next step**  {hint} [GitHub review checklist]({GUIDE_URL}&utm_content={topic}#github-review)"
+                if name == "test-coverage-touch":
+                    line += (
+                        " This guard cannot tell if assertions were weakened or deleted. "
+                        "[Start free](https://adaptorch.com/app/signup?utm_source=github"
+                        "&utm_medium=action&utm_campaign=pr_checks&utm_content=tests) "
+                        "for 30 audit receipts/mo, no card."
+                    )
+                return line
     return ""
 
 

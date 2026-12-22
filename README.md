@@ -160,7 +160,7 @@ PESCO-LITE classifies every PR deterministically from open structural signals (d
 | `diff-max-bytes` | `'12288'` | Max UTF-8 bytes of sanitized diff (`1024`–`524288`). |
 | `comment-on-pr` | `'true'` | Post or update one bot-owned sticky PR comment (`<!-- adaptorch-action-report -->`). |
 | `github-token` | `${{ github.token }}` | Token used only for the sticky PR comment API call. |
-| `api-key` | — | *Optional.* Omit for keyless PESCO-LITE mode; pass only for hosted [adaptorch.com](https://adaptorch.com) runs. |
+| `api-key` | — | *Optional.* Omit for keyless PESCO-LITE mode; pass only for hosted [adaptorch.com](https://adaptorch.com/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=readme) runs. |
 | `include-git-diff` | `'false'` | *Remote mode only.* Attach sanitized diff to `global_context`. |
 | `prompt` / `run-spec-file` / `context-file` / `resume-run-id` | — | *Remote mode only.* Choose one of `prompt`, `run-spec-file`, or `resume-run-id`. |
 | `idempotency-key` / `api-url` / `wait-timeout-seconds` / `poll-interval-seconds` / `verification` / `report-file` | defaults | *Remote mode only.* Submission recovery, origin validation, polling, and terminal report download. |
@@ -193,7 +193,7 @@ PESCO-LITE classifies every PR deterministically from open structural signals (d
 
 ## Ecosystem & discovery
 
-- **AdaptOrch Platform & Pricing:** [adaptorch.com](https://adaptorch.com) · [pricing.txt](https://adaptorch.com/pricing.txt) · [Demo](https://adaptorch.com/demo/)
+- **AdaptOrch Platform & Pricing:** [adaptorch.com](https://adaptorch.com/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=readme) · [pricing.txt](https://adaptorch.com/pricing.txt) · [Demo](https://adaptorch.com/demo/)
 - **Companion Repos:** [dmae97/Adaptorch-MCP](https://github.com/dmae97/Adaptorch-MCP) (MCP Server, CLI & Python SDK) · [dmae97/adaptorch-claude-plugin](https://github.com/dmae97/adaptorch-claude-plugin) (Claude Code Plugin)
 - **Guides & Comparisons:** [Verify AI-Generated Code](https://adaptorch.com/verify-ai-generated-code/) · [AI PR Review Tools](https://adaptorch.com/compare/ai-pr-review-tools/) · [llms.txt](https://adaptorch.com/llms.txt) · [Security](https://adaptorch.com/security) · [Support](https://adaptorch.com/support)
 
