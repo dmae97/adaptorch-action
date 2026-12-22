@@ -176,7 +176,7 @@ For [GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find
 | `sarif-file` | none | New workspace-relative path for a SARIF 2.1.0 report. A credential finding names the file, line and pattern, not the matched text. |
 | `receipt-file` | none | New workspace-relative path for the receipt JSON. |
 | `check-command` | none | One local command, run with `shell=False`, for example `pytest -q`. |
-| `check-timeout-seconds` | `'300'` | Time limit for `check-command`, from `5` to `3600`. If the command ends but leaves a process that still holds its output, the guard stops that process after 10 seconds and keeps the command's exit code. |
+| `check-timeout-seconds` | `'300'` | Time limit for `check-command`, from `5` to `3600`. If the command ends but leaves a process that still holds its output, the guard waits up to 10 more seconds, stops what is left of the command's process group and keeps the command's exit code. |
 | `diff-base-ref` | auto | Base ref. Defaults to `origin/${GITHUB_BASE_REF}`, the event base SHA, or `HEAD~1`. |
 | `diff-paths`, `diff-exclude` | all, common lockfiles | Comma- or newline-separated relative paths to check, and patterns to leave out of the counts. Excluded files are still scanned for credentials. Files outside `diff-paths` are not. |
 | `diff-max-bytes` | `'12288'` | Maximum bytes of the sanitized diff that is hashed, or sent in hosted mode, from `1024` to `524288`. The checks still read the full diff, up to 4 MiB. |
