@@ -6,17 +6,21 @@ and generic process execution. Zero proprietary AdaptOrch algorithms or scoring 
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 DEFAULT_DIFF_MAX_BYTES = 12_288
 MIN_DIFF_MAX_BYTES = 1_024
@@ -906,6 +910,34 @@ def _sanitized_check_env() -> dict[str, str]:
     }
 
 
+def _hash_output(stream: IO[bytes], digest: hashlib._Hash) -> None:
+    """Hash the first bytes of the output and drain the rest, so the command never waits on a full pipe."""
+    seen = 0
+    with stream:
+        while chunk := stream.read(65_536):
+            if seen < MAX_CHECK_OUTPUT_BYTES:
+                take = chunk[: MAX_CHECK_OUTPUT_BYTES - seen]
+                digest.update(take)
+                seen += len(take)
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Stop the command and everything it started, such as the test runner behind `npm test`."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        proc.kill()
+    else:
+        # The command itself may be gone while a detached child still holds the output.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait(timeout=5)
+
+
 def run_check_command(
     workspace: Path,
     command: str,
@@ -933,37 +965,31 @@ def run_check_command(
         raise ValueError("check-command must be a single command without shell operators.")
 
     started = time.monotonic()
+    deadline = started + timeout_seconds
     digest = hashlib.sha256()
-    child_env = _sanitized_check_env()
     try:
         proc = subprocess.Popen(
             argv,
             cwd=workspace,
-            env=child_env,
+            env=_sanitized_check_env(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             shell=False,
+            start_new_session=True,
         )
         assert proc.stdout is not None
-        seen = 0
-        deadline = started + timeout_seconds
+        # Reading blocks while the command is quiet, so a thread reads and this one keeps the deadline.
+        reader = threading.Thread(target=_hash_output, args=(proc.stdout, digest), daemon=True)
+        reader.start()
+        reader.join(timeout_seconds)
         try:
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                    raise subprocess.TimeoutExpired(argv, timeout_seconds)
-                chunk = proc.stdout.read(65_536)
-                if not chunk:
-                    break
-                if seen < MAX_CHECK_OUTPUT_BYTES:
-                    take = chunk[: MAX_CHECK_OUTPUT_BYTES - seen]
-                    digest.update(take)
-                    seen += len(take)
+            if reader.is_alive():
+                raise subprocess.TimeoutExpired(argv, timeout_seconds)
             exit_code = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
-        finally:
-            proc.stdout.close()
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            reader.join(1)
+            raise
     except FileNotFoundError:
         exit_code = 127
         digest.update(f"Executable not found: {argv[0]}".encode())

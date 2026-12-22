@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,15 +18,17 @@ ROOT = Path(__file__).resolve().parents[2]
 ACTION = ROOT / "github_action" / "main.py"
 
 
-def _load_boundary_module():
-    spec = importlib.util.spec_from_file_location(
-        "boundary_checker",
-        ROOT / "scripts" / "check_public_boundary.py",
-    )
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses look their module up here
     spec.loader.exec_module(module)
     return module
+
+
+def _load_boundary_module():
+    return _load_module("boundary_checker", ROOT / "scripts" / "check_public_boundary.py")
 
 
 class MockAdaptOrchAPI(ThreadingHTTPServer):
@@ -567,6 +570,26 @@ class GitDiffAndPRTest(unittest.TestCase):
 
         proc, _ = self.run_action(AO_API_KEY="", AO_DIFF_BASE_REF="main", AO_COMMENT_ON_PR="false")
         self.assertIn("::error file=src/billing.py,line=1,", proc.stdout)
+
+    def test_check_command_timeout_stops_a_quiet_command(self) -> None:
+        git_diff = _load_module("git_diff_under_test", ROOT / "github_action" / "git_diff.py")
+        python = Path(sys.executable).as_posix()
+        wait = "import time; time.sleep(8)"
+        commands = {
+            "no output": wait,
+            "some output": f"print(1, flush=True); {wait}",
+            "child holds the output": (
+                f"import subprocess, sys; subprocess.run([sys.executable, '-c', '{wait}'])"
+            ),
+        }
+        for name, code in commands.items():
+            with self.subTest(name):
+                started = time.monotonic()
+                outcome = git_diff.run_check_command(
+                    self.repo, f'{python} -c "{code}"', timeout_seconds=1
+                )
+                self.assertLess(time.monotonic() - started, 7)
+                self.assertEqual(outcome.exit_code, 124)
 
     def test_zero_api_key_rejects_shell_injection_in_check_command(self) -> None:
         proc, _ = self.run_action(
