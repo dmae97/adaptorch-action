@@ -191,7 +191,7 @@ CREDENTIAL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"""(?i)(?:^|[\s,{(])(?:[A-Za-z0-9_.-]*(?:secret|token|api[_-]?key|apikey|passwd|password|"""
     r"""private[_-]?key|access[_-]?key|client[_-]?secret|auth[_-]?key|signing[_-]?key))"""
-    r"""\s*[:=]\s*["']([^"'\s]{20,128})["']"""
+    r"""\s*[:=]\s*(?:["']([^"'\s]{20,128})["']|([^\s"';,)}\](]{20,128}))"""
 )
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -200,22 +200,23 @@ _HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _SAFE_SECRET_SUBSTRINGS: tuple[str, ...] = (
     "placeholder",
     "example",
-    "dummy",
-    "sample",
     "changeme",
     "your_",
     "your-",
-    "test",
-    "fake",
-    "mock",
-    "redacted",
     "xxxx",
     "0000",
     "123456",
     "${",
     "{{",
     "://",
-    "/",
+)
+_SAFE_SECRET_WORD_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:test|tests|testing|dummy|sample|example|fake|mock|"
+    r"placeholder|changeme|redacted)(?:$|[^a-z0-9])"
+)
+_PATH_EXT_RE = re.compile(
+    r"\.(?:py|js|jsx|ts|tsx|mjs|cjs|go|rs|java|rb|php|json|ya?ml|toml|ini|cfg|"
+    r"conf|txt|md|rst|sh|bash|pem|key|crt|cer|p12|pfx|env|sql|xml|csv|html|css|svg|png|jpg)$"
 )
 
 _UNTRUSTED_EVENT_EXPR = (
@@ -230,7 +231,16 @@ _UNTRUSTED_EVENT_EXPR = (
     r"commits\[[^\]]*\]\.message"
     r")\b"
 )
-_SAFE_ENV_BINDING_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*['\"]?\$\{\{")
+_UNSAFE_SCRIPT_KEYS = frozenset({"run", "script", "command", "shell", "args"})
+_ENV_KEY_BINDING_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*['\"]?\$\{\{")
+_YAML_KEY_LINE_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*:(.*)$")
+_BROAD_WRITE_PERM_RE = re.compile(
+    r"^\s*(?:contents|id-token|actions|packages|security-events|statuses|pull-requests)\s*:\s*write\b"
+)
+_CHECKOUT_USES_RE = re.compile(r"^\s*uses\s*:\s*['\"]?actions/checkout@", re.IGNORECASE)
+_CHECKOUT_HEAD_REF_RE = re.compile(
+    r"^\s*ref\s*:\s*['\"]?\$\{\{\s*github\.event\.pull_request\.head\.(?:sha|ref)\s*\}\}"
+)
 CI_HAZARD_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "workflow-pull-request-target",
@@ -268,7 +278,7 @@ REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:)[^@\s]{8,}(@)"),
     re.compile(r"(?i)(\bAuthorization\s*:\s*Bearer\s+)[^\s\"']+"),
     re.compile(
-        r"(?i)(\b(?:api[_-]?key|apikey|secret|token|passwd|password|private[_-]?key|"
+        r"(?i)(\b[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|secret|token|passwd|password|private[_-]?key|"
         r"access[_-]?key|client[_-]?secret|auth[_-]?key|signing[_-]?key)\s*[=:]\s*[\"']?)[^\s\"']{12,}"
     ),
 )
@@ -284,11 +294,23 @@ def _shannon_entropy(text: str) -> float:
     return -sum((count / length) * math.log2(count / length) for count in counts.values())
 
 
+def _is_path_like_candidate(candidate: str, lowered: str) -> bool:
+    if candidate.startswith(("/", "./", "../", "~/")):
+        return True
+    return candidate.count("/") >= 2 and bool(_PATH_EXT_RE.search(lowered))
+
+
 def _detect_high_entropy_secret(added_text: str) -> bool:
     for match in _SECRET_ASSIGNMENT_RE.finditer(added_text):
-        candidate = match.group(1)
+        candidate = match.group(1) or match.group(2)
+        if not candidate:
+            continue
         lowered = candidate.lower()
         if any(token in lowered for token in _SAFE_SECRET_SUBSTRINGS):
+            continue
+        if _SAFE_SECRET_WORD_RE.search(lowered):
+            continue
+        if _is_path_like_candidate(candidate, lowered):
             continue
         if _UUID_RE.fullmatch(candidate) or _HEX_DIGEST_RE.fullmatch(candidate):
             continue
@@ -306,17 +328,84 @@ def _detect_high_entropy_secret(added_text: str) -> bool:
     return False
 
 
+class _CiWorkflowAnalyzer:
+    """Stateful indentation-aware YAML analyzer for CI supply-chain hazards."""
+
+    def __init__(self) -> None:
+        self._stack: list[tuple[int, str]] = []
+        self._saw_pr_target = False
+        self._checkout_step_indent: int | None = None
+
+    def reset_hunk(self) -> None:
+        self._stack.clear()
+        self._checkout_step_indent = None
+
+    def feed(self, text: str, *, is_added: bool) -> list[str]:
+        stripped = text.lstrip()
+        if not stripped or stripped.startswith("#"):
+            return []
+
+        raw_indent = len(text) - len(stripped)
+        is_list_item = stripped.startswith("- ") or stripped == "-"
+        body = stripped[2:].lstrip() if stripped.startswith("- ") else ("" if stripped == "-" else stripped)
+        content_indent = raw_indent + (len(stripped) - len(body)) if is_list_item else raw_indent
+
+        if is_list_item:
+            while self._stack and self._stack[-1][0] >= raw_indent:
+                self._stack.pop()
+            if self._checkout_step_indent is not None and raw_indent < self._checkout_step_indent:
+                self._checkout_step_indent = None
+        else:
+            while self._stack and self._stack[-1][0] >= content_indent:
+                self._stack.pop()
+            if self._checkout_step_indent is not None and content_indent < self._checkout_step_indent:
+                self._checkout_step_indent = None
+
+        enclosing_key = self._stack[-1][1] if self._stack else ""
+        in_env_block = enclosing_key == "env"
+        in_permissions_block = enclosing_key == "permissions"
+        in_checkout_with = (
+            enclosing_key == "with"
+            and self._checkout_step_indent is not None
+            and self._stack[-1][0] >= self._checkout_step_indent
+        )
+
+        if CI_HAZARD_RULES[0][1].search(text):
+            self._saw_pr_target = True
+
+        hits: list[str] = []
+        if is_added:
+            for rule_name, pattern in CI_HAZARD_RULES:
+                if not pattern.search(text):
+                    continue
+                if rule_name == "workflow-script-injection":
+                    env_match = _ENV_KEY_BINDING_RE.match(body)
+                    if in_env_block and env_match and env_match.group(1).lower() not in _UNSAFE_SCRIPT_KEYS:
+                        continue
+                hits.append(rule_name)
+            if in_permissions_block and _BROAD_WRITE_PERM_RE.match(body):
+                hits.append("workflow-broad-write-permission")
+            if self._saw_pr_target and in_checkout_with and _CHECKOUT_HEAD_REF_RE.match(body):
+                hits.append("workflow-pr-target-head-checkout")
+
+        if _CHECKOUT_USES_RE.match(body):
+            self._checkout_step_indent = content_indent
+
+        key_match = _YAML_KEY_LINE_RE.match(body)
+        if key_match:
+            key_name = key_match.group(1).lower()
+            rest_val = key_match.group(2).strip()
+            if rest_val.startswith("#"):
+                rest_val = ""
+            if rest_val in {"", "|", "|-", "|+", ">", ">-", ">+"}:
+                self._stack.append((content_indent, key_name))
+                if key_name == "uses" and _CHECKOUT_USES_RE.match(body):
+                    self._checkout_step_indent = content_indent
+        return hits
+
+
 def _detect_ci_hazards(added_text: str) -> list[str]:
-    if added_text.lstrip().startswith("#"):
-        return []
-    hits: list[str] = []
-    for rule_name, pattern in CI_HAZARD_RULES:
-        if not pattern.search(added_text):
-            continue
-        if rule_name == "workflow-script-injection" and _SAFE_ENV_BINDING_RE.match(added_text):
-            continue
-        hits.append(rule_name)
-    return hits
+    return _CiWorkflowAnalyzer().feed(added_text, is_added=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -653,25 +742,89 @@ def _collect_numstat(
     return out
 
 
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def _resolve_raw_diff(
     workspace: Path,
     *,
     range_args: list[str],
     include_paths: tuple[str, ...],
 ) -> tuple[str, bool]:
-    """Return (raw_unified_diff_bounded, raw_truncated)."""
+    """Return (raw_unified_diff_bounded, raw_truncated) via streaming bounded reads."""
     common_flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", "-M"]
     tail = ["--", *include_paths] if include_paths else ["--"]
     if range_args:
-        cmd = ["diff", *common_flags, *range_args, *tail]
+        cmd = ["git", *GIT_SAFE_CONFIG_ARGS, "diff", *common_flags, *range_args, *tail]
     else:
-        cmd = ["show", "--format=", *common_flags, "HEAD", *tail]
-    proc = _run_git_bytes(workspace, cmd)
-    if proc.returncode != 0:
+        cmd = ["git", *GIT_SAFE_CONFIG_ARGS, "show", "--format=", *common_flags, "HEAD", *tail]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=workspace,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=(os.name != "nt"),
+        )
+    except OSError as exc:
+        raise ValueError("Could not read git diff from workspace; check actions/checkout step.") from exc
+
+    chunks: list[bytes] = []
+    seen = 0
+    raw_truncated = False
+    stdout = proc.stdout
+    assert stdout is not None
+
+    def _drain() -> None:
+        nonlocal seen, raw_truncated
+        try:
+            while True:
+                chunk = stdout.read(65_536)
+                if not chunk:
+                    break
+                remaining = MAX_RAW_DIFF_BYTES - seen
+                if len(chunk) > remaining:
+                    if remaining > 0:
+                        chunks.append(chunk[:remaining])
+                        seen += remaining
+                    raw_truncated = True
+                    _kill_process_tree(proc)
+                    break
+                chunks.append(chunk)
+                seen += len(chunk)
+        except OSError:
+            pass
+        finally:
+            stdout.close()
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+    try:
+        proc.wait(timeout=DEFAULT_GIT_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_tree(proc)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        reader.join(timeout=2.0)
+        raise ValueError("Git diff timed out; check diff-paths or repository size.") from exc
+    reader.join(timeout=5.0)
+
+    if not raw_truncated and proc.returncode != 0:
         raise ValueError("Could not read git diff from workspace; check actions/checkout step.")
-    raw_bytes = proc.stdout
-    raw_truncated = len(raw_bytes) > MAX_RAW_DIFF_BYTES
-    bounded = raw_bytes[:MAX_RAW_DIFF_BYTES].decode("utf-8", errors="replace")
+    bounded = b"".join(chunks).decode("utf-8", errors="replace")
     return bounded, raw_truncated
 
 
@@ -735,6 +888,7 @@ def _analyze_and_filter_diff(
     current_is_submodule = False
     current_pending_alerts: list[tuple[int, str]] = []
     current_pending_ci_hazards: list[tuple[int, str]] = []
+    ci_analyzer = _CiWorkflowAnalyzer()
 
     def record_sensitive(path: str) -> None:
         if path and path not in sensitive_seen:
@@ -797,6 +951,7 @@ def _analyze_and_filter_diff(
             current_is_submodule = False
             current_pending_alerts = []
             current_pending_ci_hazards = []
+            ci_analyzer = _CiWorkflowAnalyzer()
             continue
         if not current_lines:
             continue
@@ -828,6 +983,7 @@ def _analyze_and_filter_diff(
         hunk = HUNK_RE.match(line)
         if hunk:
             current_line_no = int(hunk.group(1))
+            ci_analyzer.reset_hunk()
             continue
         if line.startswith("+") and not line.startswith("+++"):
             current_add += 1
@@ -842,11 +998,15 @@ def _analyze_and_filter_diff(
                 current_pending_alerts.append(
                     (max(1, current_line_no), "generic-high-entropy-secret")
                 )
-            for hazard_rule in _detect_ci_hazards(added_text):
+            for hazard_rule in ci_analyzer.feed(added_text, is_added=True):
                 current_pending_ci_hazards.append((max(1, current_line_no), hazard_rule))
             current_line_no += 1
         elif line.startswith("-") and not line.startswith("---"):
             current_del += 1
+        elif line.startswith(" "):
+            ci_analyzer.feed(line[1:], is_added=False)
+            if current_line_no > 0:
+                current_line_no += 1
         elif current_line_no > 0:
             current_line_no += 1
 

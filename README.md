@@ -81,7 +81,7 @@ jobs:
 
 **Does it upload the diff?** The starter makes no AdaptOrch API call. Passing `api-key` requests hosted mode. Attaching a sanitized diff to that request requires explicit `include-git-diff: 'true'`. Review exactly what you send before enabling hosted mode.
 
-Under the hood, the runner executes deterministic stdlib-only checks with zero external calls: **cross-module coupling graph & cycle-aware review waves**, **PR size gating (`XS`–`XL`)**, **19 vendor secret rules + context-bound entropy detection** (covering spaces, Unicode paths, lockfiles, renames, and unclosed PEM keys), **4 CI/workflow supply-chain hazard rules** (`pull_request_target`, `write-all`, unpinned mutable refs, script injection), **0-test & net-test-deletion detection**, **SARIF 2.1.0 output with `partialFingerprints`**, and **verifiable Zero-Source execution receipts**.
+Under the hood, the runner executes deterministic stdlib-only checks with zero external calls: **cross-module coupling graph, transitive downstream blast radius, exported-symbol counts & cycle-aware review waves**, **PR size gating (`XS`–`XL`)**, **19 vendor secret rules + context-bound quoted/unquoted/Base64 entropy detection** (covering spaces, Unicode paths, lockfiles, renames, and unclosed PEM keys), **6 stateful YAML CI/workflow supply-chain hazard rules** (`pull_request_target`, `write-all`, broad `permissions: write`, `pull_request_target` head checkout, unpinned mutable refs, script injection), **streaming bounded 4 MiB diff reads**, **0-test & net-test-deletion detection**, **SARIF 2.1.0 output with `partialFingerprints`**, and **verifiable Zero-Source execution receipts**.
 
 ## Save a SARIF report or a receipt
 
@@ -124,9 +124,9 @@ PESCO-LITE classifies every PR deterministically from open structural signals (d
 | 1 | `secret-hygiene` | `PASS` / `WARN` / `FAIL` | `.env` (excluding templates), `*.pem`, `*.key`, SSH keys, sensitive renames, 19 vendor credential rules (OpenAI/Anthropic, GitHub, AWS, Google, Slack, Stripe keys & `whsec_`, Groq, HF, npm, PyPI, GitLab, Supabase `sbp_`, DigitalOcean `dop_v1_`, xAI `xai-`, SendGrid `SG.`, DB URIs), and context-bound high-entropy assignments across all files including lockfiles & spaces/Unicode paths |
 | 2 | `diff-scope` | `PASS` / `WARN` / `FAIL` | PR size bucket (`XS` ≤ 10, `S` ≤ 100, `M` ≤ 300, `L` ≤ 800, `XL` > 800) + optional `max-pr-size` (`off`/`S`/`M`/`L`/`XL`) |
 | 3 | `test-coverage-touch` | `PASS` / `WARN` / `FAIL` / `SKIP` | Flags executable source edits with `0` test files updated or net test-line deletions; docs-only PRs cleanly `SKIP` |
-| 4 | `ci-workflow-touch` | `PASS` / `WARN` | Flags `.github/workflows/*.yml`, `action.yml`, and CI pipeline edits plus 4 supply-chain hazards (`workflow-pull-request-target`, `workflow-write-all-permissions`, `workflow-unpinned-mutable-ref`, `workflow-script-injection`) |
-| 5 | `module-blast-radius` | `PASS` / `WARN` | Counts distinct code modules across 100% of changed files, extracts static cross-module imports (Python AST, JS/TS, Go, Rust), detects circular dependencies via iterative Tarjan SCC, and builds dependency-first topological review waves |
-| 6 | `diff-integrity` | `PASS` / `WARN` | Flags shallow clones (`fetch-depth: 1`), raw diffs exceeding the 4 MiB hunk scan cap, or capped secret-alert lists (> 25) |
+| 4 | `ci-workflow-touch` | `PASS` / `WARN` | Flags `.github/workflows/*.yml`, `action.yml`, and CI pipeline edits plus 6 stateful YAML supply-chain hazards (`workflow-pull-request-target`, `workflow-write-all-permissions`, `workflow-broad-write-permission`, `workflow-pr-target-head-checkout`, `workflow-unpinned-mutable-ref`, `workflow-script-injection`) |
+| 5 | `module-blast-radius` | `PASS` / `WARN` | Counts distinct code modules across 100% of changed files, extracts static cross-module imports (Python AST + relative dir imports, JS/TS, Go, Rust braced `use`/`mod`), computes transitive downstream impact and exported-symbol counts (integers only), detects circular dependencies via iterative Tarjan SCC, and builds dependency-first topological review waves |
+| 6 | `diff-integrity` | `PASS` / `WARN` | Flags shallow clones (`fetch-depth: 1`), streaming raw diffs exceeding the 4 MiB hunk scan cap, or capped secret-alert / CI-hazard lists (> 25) |
 | 7 | `local-check-command` | `PASS` / `FAIL` / `SKIP` | Optional `shell=False` command with stripped `AO_*`/`GITHUB_TOKEN` env, background stdout draining, process-group timeout termination, and bounded SHA-256 output hashing |
 
 ---
@@ -214,7 +214,7 @@ When asked to add a PR guard without API keys or external data egress, add `.git
     "waves": [["src/core"], ["src/service"]],
     "cycles": [],
     "coupling_density": 0.5,
-    "review_priority": [{"module": "src/core", "risk_score": 25, "fan_in": 1, "churn_lines": 12, "untested": false, "in_cycle": false, "reasons": ["fan_in=1", "churn=12"]}]
+    "review_priority": [{"module": "src/core", "risk_score": 25, "fan_in": 1, "downstream_count": 1, "exported_symbols_count": 2, "churn_lines": 12, "untested": false, "in_cycle": false, "reasons": ["fan_in=1", "churn=12"]}]
   },
   "checks": [{"name": "secret-hygiene", "status": "PASS", "detail": "..."}],
   "reason": "..."
@@ -232,7 +232,7 @@ Use `review_stages` in order: review earlier `module_graph.waves` before their i
 | Runtime dependencies | Python 3.11+ standard library only | Node/Docker/SDK + remote API |
 | Deterministic output & SARIF 2.1.0 | Yes (`partialFingerprints` included) | Non-deterministic prose |
 | Static module coupling & cycle waves | Yes (Python AST, JS/TS, Go, Rust) | Prompt-dependent |
-| CI supply-chain hazard rules | Yes (4 explicit workflow rules) | Prompt-dependent |
+| CI supply-chain hazard rules | Yes (6 stateful YAML rules) | Prompt-dependent |
 | Semantic bug or correctness proof | No (`is_correctness_proof: false`) | Best-effort review comments |
 
 ## Frequently asked questions

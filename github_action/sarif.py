@@ -177,7 +177,8 @@ def build_sarif_log(
             })
 
     secret_truncated = bundle.total_secret_alerts > len(bundle.secret_alerts)
-    if bundle.shallow_clone or bundle.raw_truncated or secret_truncated:
+    ci_hazards_truncated = bundle.total_ci_hazards > len(bundle.ci_hazards)
+    if bundle.shallow_clone or bundle.raw_truncated or secret_truncated or ci_hazards_truncated:
         details: list[str] = []
         if bundle.shallow_clone:
             details.append("shallow clone detected (configure actions/checkout with fetch-depth: 0)")
@@ -186,6 +187,10 @@ def build_sarif_log(
         if secret_truncated:
             details.append(
                 f"secret alert list capped at 25; total {bundle.total_secret_alerts} alert(s)"
+            )
+        if ci_hazards_truncated:
+            details.append(
+                f"CI hazard list capped at 25; total {bundle.total_ci_hazards} hazard(s)"
             )
         results.append({
             "ruleId": "adaptorch/diff-integrity",

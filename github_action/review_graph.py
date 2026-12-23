@@ -25,7 +25,25 @@ _JS_IMPORT_RE = re.compile(
 _GO_IMPORT_SINGLE_RE = re.compile(r'^\s*import\s+(?:[A-Za-z0-9_.]+\s+)?"([^"\n]+)"', re.MULTILINE)
 _GO_IMPORT_BLOCK_RE = re.compile(r"\bimport\s*\((.*?)\)", re.DOTALL)
 _GO_IMPORT_ENTRY_RE = re.compile(r'"([^"\n]+)"')
-_RUST_USE_RE = re.compile(r"^\s*(?:pub\s+)?use\s+(?:crate|super)::([A-Za-z0-9_]+)", re.MULTILINE)
+_RUST_USE_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+(?:crate|super)::([A-Za-z0-9_]+)", re.MULTILINE)
+_RUST_USE_BRACED_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+(?:crate|super)::\{([^}]+)\}",
+    re.MULTILINE | re.DOTALL,
+)
+_RUST_MOD_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;", re.MULTILINE)
+_JS_EXPORT_RE = re.compile(
+    r"^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|type|interface|enum)\b",
+    re.MULTILINE,
+)
+_RUST_PUB_EXPORT_RE = re.compile(
+    r"^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type)\b",
+    re.MULTILINE,
+)
+_GO_EXPORT_RE = re.compile(
+    r"^\s*(?:func\s+(?:\([^)]+\)\s+)?[A-Z]\w*|type\s+[A-Z]\w*)",
+    re.MULTILINE,
+)
+_CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
 _SENSITIVE_DOMAIN_RE = re.compile(
     r"(?:^|[/._-])(?:auth|authn|authz|identity|oauth|sso|rbac|security|crypto|"
     r"secret|token|billing|payment|payments|stripe|checkout|migration|migrations|"
@@ -126,6 +144,25 @@ def _match_module_by_segments(
     return matches
 
 
+def _module_from_dir_parts(
+    parts: list[str],
+    modules_set: set[str],
+    src_mod: str,
+) -> str | None:
+    cleaned = [p for p in parts if p and p != "."]
+    if len(cleaned) >= 2:
+        pair = f"{cleaned[0]}/{cleaned[1]}"
+        if pair in modules_set and pair != src_mod:
+            return pair
+    if cleaned and cleaned[0] in modules_set and cleaned[0] != src_mod:
+        return cleaned[0]
+    if cleaned:
+        fallback = top_level_module("/".join(cleaned))
+        if fallback in modules_set and fallback != src_mod:
+            return fallback
+    return None
+
+
 def _resolve_relative_path_module(
     rel_file: str,
     specifier: str,
@@ -136,15 +173,8 @@ def _resolve_relative_path_module(
     joined = posixpath.normpath(posixpath.join(base_dir, specifier))
     if joined.startswith("../") or joined == "..":
         return set()
-    target_mod = top_level_module(joined)
-    if target_mod in modules_set and target_mod != src_mod:
-        return {target_mod}
-    parts = [p for p in joined.split("/") if p and p != "."]
-    if len(parts) >= 2:
-        pair = f"{parts[0]}/{parts[1]}"
-        if pair in modules_set and pair != src_mod:
-            return {pair}
-    return set()
+    resolved = _module_from_dir_parts(joined.split("/"), modules_set, src_mod)
+    return {resolved} if resolved else set()
 
 
 def _python_import_deps(
@@ -176,18 +206,19 @@ def _python_import_deps(
                     candidate_segs = [*anchor, *mod_segs]
                     if not mod_segs and node.names:
                         for alias in node.names:
-                            name_segs = [*anchor, alias.name]
-                            target_mod = top_level_module("/".join(name_segs))
-                            if target_mod in modules_set and target_mod != src_mod:
-                                deps.add(target_mod)
+                            resolved = _module_from_dir_parts(
+                                [*anchor, alias.name], modules_set, src_mod
+                            )
+                            if resolved:
+                                deps.add(resolved)
+                            else:
+                                deps.update(
+                                    _match_module_by_segments([alias.name], modules_set, leaf_to_mods, src_mod)
+                                )
                     elif candidate_segs:
-                        joined = "/".join(candidate_segs)
-                        target_mod = top_level_module(joined)
-                        if target_mod in modules_set and target_mod != src_mod:
-                            deps.add(target_mod)
-                        elif len(candidate_segs) == 1 and candidate_segs[0] in modules_set:
-                            if candidate_segs[0] != src_mod:
-                                deps.add(candidate_segs[0])
+                        resolved = _module_from_dir_parts(candidate_segs, modules_set, src_mod)
+                        if resolved:
+                            deps.add(resolved)
                         else:
                             deps.update(
                                 _match_module_by_segments(mod_segs, modules_set, leaf_to_mods, src_mod)
@@ -241,7 +272,63 @@ def _rust_import_deps(
     deps: set[str] = set()
     for ident in _RUST_USE_RE.findall(text):
         deps.update(_match_module_by_segments([ident], modules_set, leaf_to_mods, src_mod))
+    for block in _RUST_USE_BRACED_RE.findall(text):
+        for entry in block.split(","):
+            token = entry.strip()
+            if not token:
+                continue
+            head = token.split("::", 1)[0].split(" as ", 1)[0].strip()
+            if re.fullmatch(r"[A-Za-z0-9_]+", head):
+                deps.update(_match_module_by_segments([head], modules_set, leaf_to_mods, src_mod))
+    for mod_name in _RUST_MOD_DECL_RE.findall(text):
+        deps.update(_match_module_by_segments([mod_name], modules_set, leaf_to_mods, src_mod))
     return deps
+
+
+def _path_matches_module(test_path: str, leaf: str) -> bool:
+    norm = _CAMEL_SPLIT_RE.sub(r"\1_\2", test_path).lower()
+    return bool(re.search(rf"(?:^|[/._-]){re.escape(leaf)}(?:$|[/._-])", norm))
+
+
+def _count_exported_symbols(text: str, suffix: str) -> int:
+    """Count public/exported top-level declarations (Zero-Source integer count only)."""
+    if suffix == ".py":
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError):
+            return 0
+        count = 0
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if not node.name.startswith("_"):
+                    count += 1
+        return count
+    if suffix in _JS_EXTS:
+        return len(_JS_EXPORT_RE.findall(text))
+    if suffix == ".rs":
+        return len(_RUST_PUB_EXPORT_RE.findall(text))
+    if suffix == ".go":
+        return len(_GO_EXPORT_RE.findall(text))
+    return 0
+
+
+def _downstream_counts(modules: tuple[str, ...], edges: set[tuple[str, str]]) -> dict[str, int]:
+    """Count distinct other modules that transitively depend on each module."""
+    rev: dict[str, set[str]] = {m: set() for m in modules}
+    for importer, dependency in edges:
+        rev.setdefault(dependency, set()).add(importer)
+    counts: dict[str, int] = {}
+    for mod in modules:
+        seen: set[str] = set()
+        stack = list(rev.get(mod, ()))
+        while stack:
+            cur = stack.pop()
+            if cur == mod or cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(rev.get(cur, ()))
+        counts[mod] = len(seen)
+    return counts
 
 
 def _tarjan_scc(nodes: tuple[str, ...], adj: dict[str, list[str]]) -> list[list[str]]:
@@ -380,7 +467,8 @@ def build_module_graph(
         leaf_to_mods.setdefault(_module_leaf(mod), []).append(mod)
 
     edges: set[tuple[str, str]] = set()
-    if workspace is not None and len(modules) >= 2:
+    exported_by_mod: dict[str, int] = {m: 0 for m in modules}
+    if workspace is not None and modules:
         try:
             root = workspace.resolve()
         except (OSError, RuntimeError):
@@ -402,6 +490,11 @@ def build_module_graph(
                 if text is None:
                     continue
                 inspected += 1
+                exported_by_mod[src_mod] = exported_by_mod.get(src_mod, 0) + _count_exported_symbols(
+                    text, suffix
+                )
+                if len(modules) < 2:
+                    continue
                 if suffix == ".py":
                     deps = _python_import_deps(item.path, text, src_mod, modules_set, leaf_to_mods)
                 elif suffix in _JS_EXTS:
@@ -422,6 +515,7 @@ def build_module_graph(
     fan_in: dict[str, int] = {m: 0 for m in modules}
     for _importer, dependency in edges:
         fan_in[dependency] = fan_in.get(dependency, 0) + 1
+    downstream = _downstream_counts(modules, edges)
 
     churn_by_mod: dict[str, int] = {m: 0 for m in modules}
     for item in items:
@@ -432,27 +526,33 @@ def build_module_graph(
             if mod in churn_by_mod:
                 churn_by_mod[mod] += item.additions + item.deletions
 
-    test_paths_lower = [
-        item.path.lower() for item in items if item.is_test or item.role == "test"
-    ]
+    test_paths = [item.path for item in items if item.is_test or item.role == "test"]
 
     priority_rows: list[dict[str, object]] = []
     for mod in modules:
         churn = churn_by_mod.get(mod, 0)
         mod_fan_in = fan_in.get(mod, 0)
+        mod_downstream = downstream.get(mod, 0)
+        mod_exports = exported_by_mod.get(mod, 0)
         in_cycle = mod in cycle_members
         leaf = _module_leaf(mod)
         if bundle.test_files == 0:
             untested = True
         elif leaf and leaf != "(root)":
-            untested = not any(leaf in tp for tp in test_paths_lower)
+            untested = not any(_path_matches_module(tp, leaf) for tp in test_paths)
         else:
             untested = False
         sensitive = bool(_SENSITIVE_DOMAIN_RE.search(mod))
 
         reasons: list[str] = []
         score = min(40, churn // 10)
-        if mod_fan_in > 0:
+        if mod_downstream > 0:
+            score += min(35, mod_downstream * 10)
+            if mod_fan_in > 0:
+                reasons.append(f"fan_in={mod_fan_in}")
+            if mod_downstream > mod_fan_in:
+                reasons.append(f"downstream={mod_downstream}")
+        elif mod_fan_in > 0:
             score += min(30, mod_fan_in * 10)
             reasons.append(f"fan_in={mod_fan_in}")
         if in_cycle:
@@ -461,6 +561,9 @@ def build_module_graph(
         if untested:
             score += 15
             reasons.append("no_matching_test_file")
+            if mod_exports > 0:
+                score += min(10, mod_exports)
+                reasons.append(f"exports={mod_exports}")
         if sensitive:
             score += 15
             reasons.append("sensitive_domain")
@@ -471,6 +574,8 @@ def build_module_graph(
             "module": mod,
             "risk_score": score,
             "fan_in": mod_fan_in,
+            "downstream_count": mod_downstream,
+            "exported_symbols_count": mod_exports,
             "churn_lines": churn,
             "untested": untested,
             "in_cycle": in_cycle,

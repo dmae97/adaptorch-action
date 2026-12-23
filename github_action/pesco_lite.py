@@ -212,6 +212,7 @@ def evaluate_pesco_lite(
     secret_count = max(len(bundle.secret_alerts), bundle.total_secret_alerts)
     ci_hazards_count = max(len(bundle.ci_hazards), bundle.total_ci_hazards)
     secret_truncated = secret_count > len(bundle.secret_alerts)
+    ci_hazards_truncated = ci_hazards_count > len(bundle.ci_hazards)
     zero_test_source_edit = bundle.source_files > 0 and bundle.test_files == 0
     zero_test_blocked = fail_on_zero_tests and zero_test_source_edit
     check_failed = check_outcome is not None and check_outcome.exit_code != 0
@@ -365,7 +366,7 @@ def evaluate_pesco_lite(
             )
         )
 
-    if bundle.shallow_clone or bundle.raw_truncated or secret_truncated:
+    if bundle.shallow_clone or bundle.raw_truncated or secret_truncated or ci_hazards_truncated:
         notes: list[str] = []
         if bundle.shallow_clone:
             notes.append("shallow clone (use actions/checkout fetch-depth: 0)")
@@ -373,6 +374,8 @@ def evaluate_pesco_lite(
             notes.append("raw diff exceeded 4 MiB scan cap (file list still checked via numstat)")
         if secret_truncated:
             notes.append(f"secret alert list capped at 25; total {secret_count}")
+        if ci_hazards_truncated:
+            notes.append(f"CI hazard list capped at 25; total {ci_hazards_count}")
         checks.append(
             PescoLiteCheck(
                 name="diff-integrity",

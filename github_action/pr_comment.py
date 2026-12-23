@@ -174,6 +174,11 @@ def format_pr_guard_markdown(
         for hazard in bundle.ci_hazards:
             loc = f"{hazard.file}:{hazard.line}"
             lines.append(f"| `{hazard.rule}` | {_escape_md_code_cell(loc)} |")
+        ci_hazards_total = max(len(bundle.ci_hazards), bundle.total_ci_hazards)
+        if ci_hazards_total > len(bundle.ci_hazards):
+            lines.append(
+                f"\n> **Note:** Showing first `{len(bundle.ci_hazards)}` of `{ci_hazards_total}` CI hazard(s)."
+            )
     if (
         pesco_advice is not None
         and pesco_advice.module_graph is not None

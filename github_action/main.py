@@ -452,7 +452,7 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
         f"size={bundle.size_label}, files={bundle.changed_files} "
         f"(+{bundle.additions}/-{bundle.deletions}), "
         f"test_files={bundle.test_files}, ci_files={bundle.ci_files}, "
-        f"secret_alerts={secret_total}",
+        f"ci_hazards={ci_hazards_total}, secret_alerts={secret_total}",
         flush=True,
     )
 
@@ -572,6 +572,7 @@ def execute(values: dict[str, str], summary_holder: list[str]) -> None:
         set_output(values, "deletions", str(bundle.deletions))
         set_output(values, "test-files", str(bundle.test_files))
         set_output(values, "ci-files", str(bundle.ci_files))
+        set_output(values, "ci-hazards", str(max(len(bundle.ci_hazards), bundle.total_ci_hazards)))
         set_output(values, "binary-files", str(bundle.binary_files))
         set_output(values, "secret-alerts", str(max(len(bundle.secret_alerts), bundle.total_secret_alerts)))
 

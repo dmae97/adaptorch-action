@@ -482,6 +482,153 @@ class DefectRegressionAndUpgradeTest(unittest.TestCase):
             rec_doc = json.loads((repo / "out-receipt.json").read_text(encoding="utf-8"))
             self.assertTrue(receipt.verify_zero_source_receipt(rec_doc))
 
+    def test_a1_stateful_yaml_ci_hazards_and_safe_env_context(self) -> None:
+        raw = "\n".join([
+            "diff --git a/.github/workflows/sec.yml b/.github/workflows/sec.yml",
+            "--- /dev/null",
+            "+++ b/.github/workflows/sec.yml",
+            "@@ -0,0 +1,16 @@",
+            "+on: pull_request_target",
+            "+permissions:",
+            "+  contents: write",
+            "+  id-token: write",
+            "+jobs:",
+            "+  build:",
+            "+    runs-on: ubuntu-latest",
+            "+    steps:",
+            "+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+            "+        with:",
+            "+          ref: ${{ github.event.pull_request.head.sha }}",
+            "+      - run: ${{ github.event.pull_request.title }}",
+            "+      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea",
+            "+        with:",
+            "+          script: ${{ github.event.comment.body }}",
+            "+      - env:",
+            "+          SAFE_TITLE: ${{ github.event.pull_request.title }}",
+            "+        run: echo \"$SAFE_TITLE\"",
+        ]) + "\n"
+        _, _, _, _, _, _, hazards = git_diff._analyze_and_filter_diff(raw, (), [])
+        rules = [h.rule for h in hazards]
+        self.assertEqual(rules.count("workflow-pull-request-target"), 1)
+        self.assertEqual(rules.count("workflow-broad-write-permission"), 2)
+        self.assertEqual(rules.count("workflow-pr-target-head-checkout"), 1)
+        self.assertEqual(rules.count("workflow-script-injection"), 2)
+
+        ctx_raw = "\n".join([
+            "diff --git a/.github/workflows/env_ctx.yml b/.github/workflows/env_ctx.yml",
+            "--- a/.github/workflows/env_ctx.yml",
+            "+++ b/.github/workflows/env_ctx.yml",
+            "@@ -1,4 +1,5 @@",
+            " steps:",
+            "   - env:",
+            "       EXISTING: ok",
+            "+      SAFE_BODY: ${{ github.event.issue.body }}",
+            "     run: echo \"$SAFE_BODY\"",
+        ]) + "\n"
+        _, _, _, _, _, _, ctx_hazards = git_diff._analyze_and_filter_diff(ctx_raw, (), [])
+        self.assertEqual(ctx_hazards, [])
+
+    def test_a2_relative_dirs_rust_braced_mod_boundary_tests_and_downstream(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            _git(repo, "checkout", "-qb", "feat/a2")
+            for mod in ("core", "service", "api", "auth"):
+                (repo / "src" / mod).mkdir(parents=True, exist_ok=True)
+            (repo / "src" / "core" / "__init__.py").write_text("def exported_fn():\n    return 1\ndef _priv():\n    return 0\n", encoding="utf-8")
+            (repo / "src" / "service" / "logic.py").write_text("from .. import core\n", encoding="utf-8")
+            (repo / "src" / "api" / "mod.rs").write_text("use crate::{service, auth};\npub fn serve() {}\n", encoding="utf-8")
+            (repo / "src" / "auth" / "mod.rs").write_text("pub fn check() {}\n", encoding="utf-8")
+            (repo / "tests").mkdir(exist_ok=True)
+            (repo / "tests" / "test_capital.py").write_text("def test_cap():\n    assert True\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "a2")
+
+            bundle = git_diff.collect_git_diff(repo, base_ref="main")
+            graph = review_graph.build_module_graph(bundle, workspace=repo)
+            self.assertIn(("src/service", "src/core"), graph.edges)
+            self.assertIn(("src/api", "src/service"), graph.edges)
+            self.assertIn(("src/api", "src/auth"), graph.edges)
+            by_mod = {row["module"]: row for row in graph.review_priority}
+            self.assertTrue(by_mod["src/api"]["untested"])
+            self.assertEqual(by_mod["src/core"]["downstream_count"], 2)
+            self.assertEqual(by_mod["src/core"]["exported_symbols_count"], 1)
+            self.assertEqual(by_mod["src/api"]["exported_symbols_count"], 1)
+
+    def test_a3_streaming_raw_diff_truncates_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            _git(repo, "checkout", "-qb", "feat/big")
+            (repo / "src" / "big.txt").write_text(("z" * 79 + "\n") * 70_000, encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "big")
+            raw_diff, truncated = git_diff._resolve_raw_diff(
+                repo, range_args=["main...HEAD"], include_paths=()
+            )
+            self.assertTrue(truncated)
+            self.assertLessEqual(len(raw_diff.encode("utf-8")), git_diff.MAX_RAW_DIFF_BYTES)
+
+    def test_a4_base64_and_unquoted_entropy_secrets_with_redaction(self) -> None:
+        positives = [
+            'aws_secret_access_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYz9Ab8Cd1"',
+            "API_SECRET: Xq9!mK2#pL8@vR4$wT7&yZ1*nB5",
+            "CLIENT_SECRET=AbCdEf948271!@#GhIjKl736",
+            'auth_key = "K9x!pQ2#contestWinner8@mL4$zV7"',
+        ]
+        negatives = [
+            'private_key = "/etc/ssl/private/server_cert.pem"',
+            'token = "src/auth/providers/oauth_token.py"',
+            'auth_key = "https://example.com/auth/callback"',
+            'api_key = "your_placeholder_api_key_here"',
+        ]
+        for line in positives:
+            self.assertTrue(git_diff._detect_high_entropy_secret(line), line)
+            redacted = git_diff.redact_secrets(line, ())
+            self.assertIn("[REDACTED]", redacted, line)
+        for line in negatives:
+            self.assertFalse(git_diff._detect_high_entropy_secret(line), line)
+
+    def test_a5_ci_hazard_cap_diff_integrity_notice(self) -> None:
+        hazards = tuple(
+            git_diff.CiHazard(".github/workflows/ci.yml", i + 1, "workflow-unpinned-mutable-ref")
+            for i in range(25)
+        )
+        bundle = git_diff.GitDiffBundle(
+            diff_text="",
+            stat_text="- .github/workflows/ci.yml (+30/-0)",
+            base_ref="main",
+            head_sha="a" * 40,
+            changed_files=1,
+            diff_bytes=100,
+            diff_sha256="0" * 64,
+            truncated=False,
+            skipped_sensitive=0,
+            additions=30,
+            deletions=0,
+            size_label="S",
+            source_files=0,
+            test_files=0,
+            top_files=(git_diff.FileStat(".github/workflows/ci.yml", 30, 0, False, "ci"),),
+            sensitive_files=(),
+            secret_alerts=(),
+            all_files=(git_diff.FileStat(".github/workflows/ci.yml", 30, 0, False, "ci"),),
+            ci_files=1,
+            ci_paths=(".github/workflows/ci.yml",),
+            ci_hazards=hazards,
+            total_ci_hazards=30,
+        )
+        adv = pesco_lite.evaluate_pesco_lite(bundle)
+        di = next(c for c in adv.checks if c.name == "diff-integrity")
+        self.assertEqual(di.status, "WARN")
+        self.assertIn("CI hazard list capped at 25; total 30", di.detail)
+        sarif_doc = sarif.build_sarif_log(bundle, adv)
+        self.assertTrue(
+            any(r["ruleId"] == "adaptorch/diff-integrity" for r in sarif_doc["runs"][0]["results"])
+        )
+        md = pr_comment.format_pr_guard_markdown(bundle, pesco_advice=adv)
+        self.assertIn("Showing first `25` of `30` CI hazard(s)", md)
+
 
 if __name__ == "__main__":
     unittest.main()
