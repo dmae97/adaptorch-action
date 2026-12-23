@@ -24,10 +24,12 @@ ALLOWED = {
     "github_action/pesco_lite.py",
     "github_action/pr_comment.py",
     "github_action/receipt.py",
+    "github_action/review_graph.py",
     "github_action/sarif.py",
     "github_action/tests/mock_server.py",
     "github_action/tests/test_action.py",
     "github_action/tests/test_git_diff_and_pr.py",
+    "github_action/tests/test_review_graph_and_upgrades.py",
     "scripts/check_public_boundary.py",
     *(CLIENT + name for name in (
         "__init__.py", "client.py", "config.py", "errors.py", "json_limits.py",
@@ -41,6 +43,7 @@ ALLOWED_INTERNAL_IMPORTS = {
     "pesco_lite",
     "pr_comment",
     "receipt",
+    "review_graph",
     "sarif",
 }
 FORBIDDEN_SUFFIXES = {".so", ".pyd", ".pyc", ".pyo", ".whl", ".wasm", ".rs", ".dll", ".dylib"}

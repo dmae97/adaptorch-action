@@ -9,10 +9,13 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
+import signal
 import subprocess
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -174,10 +177,74 @@ CREDENTIAL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("npm-token", re.compile(r"\bnpm_[0-9A-Za-z]{24,}\b")),
     ("pypi-token", re.compile(r"\bpypi-[0-9A-Za-z_-]{24,}\b")),
     ("gitlab-token", re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b")),
+    ("stripe-webhook-secret", re.compile(r"\bwhsec_[0-9A-Za-z]{24,}\b")),
+    ("supabase-token", re.compile(r"\bsbp_[0-9a-f]{40}\b")),
+    ("digitalocean-token", re.compile(r"\bdop_v1_[0-9a-f]{64}\b")),
+    ("xai-api-key", re.compile(r"\bxai-[0-9A-Za-z]{32,}\b")),
+    ("sendgrid-api-key", re.compile(r"\bSG\.[0-9A-Za-z_-]{20,}\.[0-9A-Za-z_-]{30,}\b")),
     (
         "db-uri-password",
         re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:[^@\s]{8,}@"),
     ),
+)
+
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"""(?i)(?:^|[\s,{(])(?:[A-Za-z0-9_.-]*(?:secret|token|api[_-]?key|apikey|passwd|password|"""
+    r"""private[_-]?key|access[_-]?key|client[_-]?secret|auth[_-]?key|signing[_-]?key))"""
+    r"""\s*[:=]\s*["']([^"'\s]{20,128})["']"""
+)
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_SAFE_SECRET_SUBSTRINGS: tuple[str, ...] = (
+    "placeholder",
+    "example",
+    "dummy",
+    "sample",
+    "changeme",
+    "your_",
+    "your-",
+    "test",
+    "fake",
+    "mock",
+    "redacted",
+    "xxxx",
+    "0000",
+    "123456",
+    "${",
+    "{{",
+    "://",
+    "/",
+)
+
+_UNTRUSTED_EVENT_EXPR = (
+    r"\$\{\{\s*github\.event\.(?:"
+    r"issue\.(?:title|body)|"
+    r"pull_request\.(?:title|body|head\.ref|head\.label)|"
+    r"comment\.body|"
+    r"review\.body|"
+    r"review_comment\.body|"
+    r"discussion\.(?:title|body)|"
+    r"head_commit\.(?:message|author\.name|author\.email)|"
+    r"commits\[[^\]]*\]\.message"
+    r")\b"
+)
+_SAFE_ENV_BINDING_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*['\"]?\$\{\{")
+CI_HAZARD_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "workflow-pull-request-target",
+        re.compile(r"^\s*(?:on\s*:\s*(?:\[[^\]]*\b)?|-\s*)?pull_request_target\b"),
+    ),
+    ("workflow-write-all-permissions", re.compile(r"^\s*permissions\s*:\s*write-all\b")),
+    (
+        "workflow-unpinned-mutable-ref",
+        re.compile(
+            r"""^\s*(?:-\s*)?uses\s*:\s*["']?[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+"""
+            r"""@(?:main|master|HEAD|latest|dev|develop)(?:["']|\s|#|$)"""
+        ),
+    ),
+    ("workflow-script-injection", re.compile(_UNTRUSTED_EVENT_EXPR)),
 )
 
 REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -193,15 +260,77 @@ REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bnpm_[0-9A-Za-z]{24,}\b"),
     re.compile(r"\bpypi-[0-9A-Za-z_-]{24,}\b"),
     re.compile(r"\bglpat-[0-9A-Za-z_-]{20,}\b"),
+    re.compile(r"\bwhsec_[0-9A-Za-z]{24,}\b"),
+    re.compile(r"\bsbp_[0-9a-f]{40}\b"),
+    re.compile(r"\bdop_v1_[0-9a-f]{64}\b"),
+    re.compile(r"\bxai-[0-9A-Za-z]{32,}\b"),
+    re.compile(r"\bSG\.[0-9A-Za-z_-]{20,}\.[0-9A-Za-z_-]{30,}\b"),
     re.compile(r"(\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:)[^@\s]{8,}(@)"),
     re.compile(r"(?i)(\bAuthorization\s*:\s*Bearer\s+)[^\s\"']+"),
-    re.compile(r"(?i)(\b(?:api[_-]?key|secret|token|password)\s*[=:]\s*[\"']?)[^\s\"']{12,}"),
+    re.compile(
+        r"(?i)(\b(?:api[_-]?key|apikey|secret|token|passwd|password|private[_-]?key|"
+        r"access[_-]?key|client[_-]?secret|auth[_-]?key|signing[_-]?key)\s*[=:]\s*[\"']?)[^\s\"']{12,}"
+    ),
 )
+
+
+def _shannon_entropy(text: str) -> float:
+    if not text:
+        return 0.0
+    length = len(text)
+    counts: dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    return -sum((count / length) * math.log2(count / length) for count in counts.values())
+
+
+def _detect_high_entropy_secret(added_text: str) -> bool:
+    for match in _SECRET_ASSIGNMENT_RE.finditer(added_text):
+        candidate = match.group(1)
+        lowered = candidate.lower()
+        if any(token in lowered for token in _SAFE_SECRET_SUBSTRINGS):
+            continue
+        if _UUID_RE.fullmatch(candidate) or _HEX_DIGEST_RE.fullmatch(candidate):
+            continue
+        classes = 0
+        if any(ch.islower() for ch in candidate):
+            classes += 1
+        if any(ch.isupper() for ch in candidate):
+            classes += 1
+        if any(ch.isdigit() for ch in candidate):
+            classes += 1
+        if any(not ch.isalnum() for ch in candidate):
+            classes += 1
+        if classes >= 3 and _shannon_entropy(candidate) >= 3.8:
+            return True
+    return False
+
+
+def _detect_ci_hazards(added_text: str) -> list[str]:
+    if added_text.lstrip().startswith("#"):
+        return []
+    hits: list[str] = []
+    for rule_name, pattern in CI_HAZARD_RULES:
+        if not pattern.search(added_text):
+            continue
+        if rule_name == "workflow-script-injection" and _SAFE_ENV_BINDING_RE.match(added_text):
+            continue
+        hits.append(rule_name)
+    return hits
 
 
 @dataclass(frozen=True, slots=True)
 class SecretAlert:
     """Line-level pointer for an accidental credential or sensitive file addition."""
+
+    file: str
+    line: int
+    rule: str
+
+
+@dataclass(frozen=True, slots=True)
+class CiHazard:
+    """Line-level pointer for a risky CI/workflow supply-chain pattern."""
 
     file: str
     line: int
@@ -252,6 +381,8 @@ class GitDiffBundle:
     shallow_clone: bool = False
     test_net_deletions: int = 0
     ci_paths: tuple[str, ...] = ()
+    ci_hazards: tuple[CiHazard, ...] = ()
+    total_ci_hazards: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -482,31 +613,43 @@ def _collect_numstat(
     *,
     range_args: list[str],
     include_paths: tuple[str, ...],
-) -> list[tuple[str, int, int, bool]]:
-    """Return [(path, additions, deletions, is_binary)] covering 100% of changed files."""
+) -> list[tuple[str, str, int, int, bool]]:
+    """Return [(new_path, old_path, additions, deletions, is_binary)] covering 100% of changed files."""
     tail = ["--", *include_paths] if include_paths else ["--"]
     if range_args:
-        args = ["diff", "--numstat", "-z", "--no-renames", *range_args, *tail]
+        args = ["diff", "--numstat", "-z", "-M", *range_args, *tail]
     else:
-        args = ["show", "--format=", "--numstat", "-z", "--no-renames", "HEAD", *tail]
+        args = ["show", "--format=", "--numstat", "-z", "-M", "HEAD", *tail]
     proc = _run_git_bytes(workspace, args)
     if proc.returncode != 0 or not proc.stdout:
         return []
-    out: list[tuple[str, int, int, bool]] = []
-    for token in proc.stdout.split(b"\x00"):
+    out: list[tuple[str, str, int, int, bool]] = []
+    tokens = proc.stdout.split(b"\x00")
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
         if not token:
+            idx += 1
             continue
         parts = token.split(b"\t", 2)
         if len(parts) != 3:
+            idx += 1
             continue
         add_b, del_b, path_b = parts
-        rel = _normalize_rel_path(path_b.decode("utf-8", errors="replace"))
-        if not rel:
+        old_rel = ""
+        if path_b == b"" and idx + 2 < len(tokens):
+            old_rel = _normalize_rel_path(tokens[idx + 1].decode("utf-8", errors="replace"))
+            rel = _normalize_rel_path(tokens[idx + 2].decode("utf-8", errors="replace"))
+            idx += 3
+        else:
+            rel = _normalize_rel_path(path_b.decode("utf-8", errors="replace"))
+            idx += 1
+        if not rel and not old_rel:
             continue
         is_bin = add_b == b"-" or del_b == b"-"
         add_n = 0 if is_bin else int(add_b)
         del_n = 0 if is_bin else int(del_b)
-        out.append((rel, add_n, del_n, is_bin))
+        out.append((rel, old_rel, add_n, del_n, is_bin))
     return out
 
 
@@ -517,7 +660,7 @@ def _resolve_raw_diff(
     include_paths: tuple[str, ...],
 ) -> tuple[str, bool]:
     """Return (raw_unified_diff_bounded, raw_truncated)."""
-    common_flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--unified=3"]
+    common_flags = ["--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", "-M"]
     tail = ["--", *include_paths] if include_paths else ["--"]
     if range_args:
         cmd = ["diff", *common_flags, *range_args, *tail]
@@ -546,6 +689,11 @@ def _pr_size_label(total_lines: int) -> str:
 
 def _extract_diff_git_fallback_path(header_line: str) -> str:
     rest = header_line[len("diff --git ") :]
+    # Exact symmetric split handles unquoted paths containing " b/" (e.g. "dir b/file.py").
+    if rest.startswith("a/") and (len(rest) - 1) % 2 == 0:
+        half = (len(rest) - 1) // 2
+        if rest[half] == " " and rest[half + 1 :].startswith("b/") and rest[2:half] == rest[half + 3 :]:
+            return _normalize_rel_path(rest[half + 1 :])
     # Fast path for standard unquoted "a/<path> b/<path>" including spaces in path.
     if rest.startswith("a/") and " b/" in rest:
         _, _, b_part = rest.rpartition(" b/")
@@ -563,17 +711,18 @@ def _extract_diff_git_fallback_path(header_line: str) -> str:
 def _analyze_and_filter_diff(
     raw_diff: str,
     extra_excludes: tuple[str, ...],
-    numstat_entries: list[tuple[str, int, int, bool]],
-) -> tuple[str, list[FileStat], list[str], list[SecretAlert], int, int]:
-    """Filter sensitive/excluded files and collect per-file line counts & secret alerts.
+    numstat_entries: list[tuple[str, str, int, int, bool]],
+) -> tuple[str, list[FileStat], list[str], list[SecretAlert], int, int, list[CiHazard]]:
+    """Filter sensitive/excluded files and collect per-file line counts, secret alerts, and CI hazards.
 
-    Returns (kept_diff, file_stats, sensitive_files, secret_alerts, lockfiles_changed, submodule_count).
+    Returns (kept_diff, file_stats, sensitive_files, secret_alerts, lockfiles_changed, submodule_count, ci_hazards).
     """
     kept_chunks: list[str] = []
     parsed_stats: dict[str, FileStat] = {}
     sensitive_seen: dict[str, None] = {}
     lockfiles_seen: set[str] = set()
     secret_alerts: list[SecretAlert] = []
+    ci_hazards: list[CiHazard] = []
     submodule_paths: set[str] = set()
 
     current_lines: list[str] = []
@@ -585,6 +734,7 @@ def _analyze_and_filter_diff(
     current_is_binary = False
     current_is_submodule = False
     current_pending_alerts: list[tuple[int, str]] = []
+    current_pending_ci_hazards: list[tuple[int, str]] = []
 
     def record_sensitive(path: str) -> None:
         if path and path not in sensitive_seen:
@@ -622,6 +772,9 @@ def _analyze_and_filter_diff(
                 is_binary=current_is_binary,
                 is_submodule=current_is_submodule,
             )
+            if role == "ci":
+                for ln_no, rule_name in current_pending_ci_hazards:
+                    ci_hazards.append(CiHazard(file=effective_path, line=ln_no, rule=rule_name))
             parsed_stats[effective_path] = FileStat(
                 path=effective_path,
                 additions=current_add,
@@ -643,6 +796,7 @@ def _analyze_and_filter_diff(
             current_is_binary = False
             current_is_submodule = False
             current_pending_alerts = []
+            current_pending_ci_hazards = []
             continue
         if not current_lines:
             continue
@@ -678,10 +832,18 @@ def _analyze_and_filter_diff(
         if line.startswith("+") and not line.startswith("+++"):
             current_add += 1
             added_text = line[1:]
+            matched_vendor = False
             for rule_name, pattern in CREDENTIAL_RULES:
                 if pattern.search(added_text):
                     current_pending_alerts.append((max(1, current_line_no), rule_name))
+                    matched_vendor = True
                     break
+            if not matched_vendor and _detect_high_entropy_secret(added_text):
+                current_pending_alerts.append(
+                    (max(1, current_line_no), "generic-high-entropy-secret")
+                )
+            for hazard_rule in _detect_ci_hazards(added_text):
+                current_pending_ci_hazards.append((max(1, current_line_no), hazard_rule))
             current_line_no += 1
         elif line.startswith("-") and not line.startswith("---"):
             current_del += 1
@@ -691,8 +853,14 @@ def _analyze_and_filter_diff(
     flush()
 
     # Reconcile against 100% full-repo numstat so files beyond MAX_RAW_DIFF_BYTES are never dropped!
-    for rel, add_n, del_n, is_bin in numstat_entries:
+    for rel, old_rel, add_n, del_n, is_bin in numstat_entries:
         exclude, sensitive, is_lock = _is_sensitive_or_lockfile(rel, extra_excludes)
+        if not sensitive and old_rel and old_rel != rel:
+            _, old_sens, _ = _is_sensitive_or_lockfile(old_rel, extra_excludes)
+            if old_sens:
+                record_sensitive(old_rel)
+                exclude = True
+                sensitive = True
         if is_lock:
             lockfiles_seen.add(rel)
         if sensitive:
@@ -719,6 +887,7 @@ def _analyze_and_filter_diff(
         secret_alerts,
         len(lockfiles_seen),
         len(submodule_paths),
+        ci_hazards,
     )
 
 
@@ -809,6 +978,7 @@ def collect_git_diff(
         secret_alerts,
         lockfiles_changed,
         submodule_files,
+        ci_hazards,
     ) = _analyze_and_filter_diff(raw_diff, exclude_patterns, numstat_entries)
     sanitized = redact_secrets(filtered_diff, runtime_secrets)
     stat_lines = [f"- {item.path} (+{item.additions}/-{item.deletions})" for item in file_stats[:50]]
@@ -865,6 +1035,8 @@ def collect_git_diff(
         shallow_clone=shallow_clone,
         test_net_deletions=test_net_deletions,
         ci_paths=tuple(item.path for item in ci_items),
+        ci_hazards=tuple(ci_hazards[:25]),
+        total_ci_hazards=len(ci_hazards),
     )
 
 
@@ -936,36 +1108,48 @@ def run_check_command(
             argv,
             cwd=workspace,
             env=child_env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             shell=False,
+            start_new_session=(os.name != "nt"),
         )
         assert proc.stdout is not None
-        seen = 0
-        deadline = started + timeout_seconds
-        try:
+        stdout_pipe = proc.stdout
+
+        def _drain_stdout() -> None:
+            seen = 0
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                    raise subprocess.TimeoutExpired(argv, timeout_seconds)
-                chunk = proc.stdout.read(65_536)
+                chunk = stdout_pipe.read(65_536)
                 if not chunk:
                     break
                 if seen < MAX_CHECK_OUTPUT_BYTES:
                     take = chunk[: MAX_CHECK_OUTPUT_BYTES - seen]
                     digest.update(take)
                     seen += len(take)
-            exit_code = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+
+        reader = threading.Thread(target=_drain_stdout, daemon=True)
+        reader.start()
+        try:
+            exit_code = proc.wait(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            if os.name != "nt":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+            else:
+                proc.kill()
+            proc.wait(timeout=5)
+            reader.join(timeout=2.0)
+            exit_code = 124
+            digest.update(f"Command timed out after {timeout_seconds}s.".encode())
         finally:
-            proc.stdout.close()
+            reader.join(timeout=2.0)
+            stdout_pipe.close()
     except FileNotFoundError:
         exit_code = 127
         digest.update(f"Executable not found: {argv[0]}".encode())
-    except subprocess.TimeoutExpired:
-        exit_code = 124
-        digest.update(f"Command timed out after {timeout_seconds}s.".encode())
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     return CheckOutcome(

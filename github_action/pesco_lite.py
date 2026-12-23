@@ -10,7 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from git_diff import CheckOutcome, FileStat, GitDiffBundle
+from git_diff import CheckOutcome, GitDiffBundle
+from review_graph import ModuleGraph, build_module_graph, extract_modules, top_level_module
 
 TOPOLOGY_SINGLE_PASS = "SINGLE_PASS"
 TOPOLOGY_SEQUENTIAL_CHECKLIST = "SEQUENTIAL_CHECKLIST"
@@ -47,12 +48,14 @@ class PescoLiteAdvice:
     reason: str
     size_exceeded: bool
     review_stages: tuple[dict[str, object], ...] = ()
+    module_graph: ModuleGraph | None = None
+    ci_hazards_count: int = 0
 
     def checks_summary(self) -> str:
         return ",".join(f"{item.name}={item.status}" for item in self.checks)
 
     def to_plan_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema_version": "adaptorch.pesco-lite-plan/v1",
             "mode": self.mode,
             "zero_byok": True,
@@ -66,52 +69,26 @@ class PescoLiteAdvice:
                 for item in self.checks
             ],
             "reason": self.reason,
+            "ci_hazards_count": self.ci_hazards_count,
         }
+        if self.module_graph is not None:
+            payload["module_graph"] = self.module_graph.to_payload()
+        return payload
 
 
 def _top_level_module(rel_path: str) -> str:
-    parts = Path(rel_path).parts
-    if len(parts) <= 1:
-        return "(root)"
-    if parts[0] in {"src", "packages", "apps", "lib", "services"} and len(parts) >= 3:
-        return f"{parts[0]}/{parts[1]}"
-    return parts[0]
-
-
-def _is_blast_radius_item(item: FileStat) -> bool:
-    if item.is_test or item.role in {"test", "docs"}:
-        return False
-    return _top_level_module(item.path) != "(root)"
+    return top_level_module(rel_path)
 
 
 def _extract_modules(bundle: GitDiffBundle) -> tuple[str, ...]:
-    seen: dict[str, None] = {}
-    items = bundle.all_files if bundle.all_files else bundle.top_files
-    if items:
-        for item in items:
-            if _is_blast_radius_item(item):
-                seen[_top_level_module(item.path)] = None
-        if seen:
-            return tuple(sorted(seen.keys()))
-        # If every touched file is root-level or test/docs, fall back to non-test/non-doc paths
-        for item in items:
-            if not item.is_test and item.role != "docs":
-                seen[_top_level_module(item.path)] = None
-        return tuple(sorted(seen.keys()))
-
-    for line in bundle.stat_text.splitlines():
-        if not line.startswith("- ") or line.startswith("- ..."):
-            continue
-        path_part = line[2:].rsplit(" (+", 1)[0].strip()
-        if path_part:
-            seen[_top_level_module(path_part)] = None
-    return tuple(sorted(seen.keys()))
+    return extract_modules(bundle)
 
 
 def _build_review_stages(
     topology: str,
     modules: tuple[str, ...],
     bundle: GitDiffBundle,
+    module_graph: ModuleGraph | None = None,
 ) -> tuple[dict[str, object], ...]:
     if topology == TOPOLOGY_ESCALATE_GUARD:
         return (
@@ -127,6 +104,24 @@ def _build_review_stages(
             },
         )
     if topology == TOPOLOGY_PARALLEL_MODULE_SPLIT:
+        if module_graph is not None and module_graph.waves:
+            stages: list[dict[str, object]] = []
+            for idx, wave in enumerate(module_graph.waves, start=1):
+                stages.append(
+                    {
+                        "stage": idx,
+                        "mode": "parallel_module_review" if len(wave) > 1 else "module_review",
+                        "targets": list(wave),
+                    }
+                )
+            stages.append(
+                {
+                    "stage": len(stages) + 1,
+                    "mode": "integration_and_test_check",
+                    "focus": "Verify cross-module contracts and regression tests",
+                }
+            )
+            return tuple(stages)
         return (
             {
                 "stage": 1,
@@ -140,10 +135,45 @@ def _build_review_stages(
             },
         )
     if topology == TOPOLOGY_SEQUENTIAL_CHECKLIST:
+        if module_graph is not None and module_graph.cycles:
+            return (
+                {
+                    "stage": 1,
+                    "mode": "cycle_resolution_review",
+                    "targets": [m for comp in module_graph.cycles for m in comp],
+                    "focus": "Review circular module dependencies together before checking callers",
+                },
+                {
+                    "stage": 2,
+                    "mode": "verification_checklist",
+                    "focus": "Confirm CI workflows, supply-chain hazards, and test pass",
+                },
+            )
+        if module_graph is not None and module_graph.waves and len(module_graph.waves) >= 3:
+            stages = [
+                {
+                    "stage": idx,
+                    "mode": "dependency_wave_review",
+                    "targets": list(wave),
+                }
+                for idx, wave in enumerate(module_graph.waves, start=1)
+            ]
+            stages.append(
+                {
+                    "stage": len(stages) + 1,
+                    "mode": "verification_checklist",
+                    "focus": "Confirm cross-module contracts, CI workflows, and test pass",
+                }
+            )
+            return tuple(stages)
         focus = (
             "Review source changes, then verify missing test coverage"
             if bundle.source_files > 0 and bundle.test_files == 0
-            else "Review implementation and corresponding tests sequentially"
+            else (
+                "Review source changes and deleted test lines before approval"
+                if bundle.test_net_deletions > 0
+                else "Review implementation and corresponding tests sequentially"
+            )
         )
         return (
             {"stage": 1, "mode": "implementation_review", "focus": focus},
@@ -165,6 +195,7 @@ def evaluate_pesco_lite(
     fail_on_secrets: bool = True,
     max_pr_size: str = "off",
     fail_on_zero_tests: bool = False,
+    workspace: Path | None = None,
 ) -> PescoLiteAdvice:
     """Evaluate open structural PR signals and emit local PESCO-LITE review advice."""
     normalized_cap = (max_pr_size or "off").strip()
@@ -175,12 +206,20 @@ def evaluate_pesco_lite(
     if normalized_cap not in ALLOWED_MAX_PR_SIZES:
         raise ValueError("max-pr-size must be off, S, M, L, or XL.")
 
-    modules = _extract_modules(bundle)
+    module_graph = build_module_graph(bundle, workspace=workspace)
+    modules = module_graph.modules
     module_count = len(modules)
     secret_count = max(len(bundle.secret_alerts), bundle.total_secret_alerts)
+    ci_hazards_count = max(len(bundle.ci_hazards), bundle.total_ci_hazards)
+    secret_truncated = secret_count > len(bundle.secret_alerts)
     zero_test_source_edit = bundle.source_files > 0 and bundle.test_files == 0
     zero_test_blocked = fail_on_zero_tests and zero_test_source_edit
     check_failed = check_outcome is not None and check_outcome.exit_code != 0
+    coupled_chain = (
+        module_count >= 3
+        and module_graph.coupling_density >= 0.5
+        and len(module_graph.waves) >= 3
+    )
 
     size_rank = SIZE_ORDER.get(bundle.size_label, 5)
     size_exceeded = normalized_cap != "off" and size_rank >= SIZE_ORDER[normalized_cap]
@@ -272,11 +311,14 @@ def evaluate_pesco_lite(
         )
 
     if bundle.ci_files > 0:
+        ci_detail = f"{bundle.ci_files} CI/workflow or action definition file(s) modified"
+        if ci_hazards_count > 0:
+            ci_detail += f"; {ci_hazards_count} supply-chain hazard(s)"
         checks.append(
             PescoLiteCheck(
                 name="ci-workflow-touch",
                 status="WARN",
-                detail=f"{bundle.ci_files} CI/workflow or action definition file(s) modified",
+                detail=ci_detail,
             )
         )
     else:
@@ -288,12 +330,30 @@ def evaluate_pesco_lite(
             )
         )
 
-    if module_count >= 3:
+    if module_graph.cycles:
+        cycle_count = sum(len(c) for c in module_graph.cycles)
         checks.append(
             PescoLiteCheck(
                 name="module-blast-radius",
                 status="WARN",
-                detail=f"{module_count} distinct code modules touched",
+                detail=(
+                    f"{module_count} code module(s) touched with circular dependency across "
+                    f"{cycle_count} module(s)"
+                ),
+            )
+        )
+    elif module_count >= 3:
+        blast_detail = f"{module_count} distinct code modules touched"
+        if module_graph.edges:
+            blast_detail += (
+                f" (coupling={module_graph.coupling_density:.2f}, "
+                f"waves={len(module_graph.waves)})"
+            )
+        checks.append(
+            PescoLiteCheck(
+                name="module-blast-radius",
+                status="WARN",
+                detail=blast_detail,
             )
         )
     else:
@@ -305,12 +365,14 @@ def evaluate_pesco_lite(
             )
         )
 
-    if bundle.shallow_clone or bundle.raw_truncated:
+    if bundle.shallow_clone or bundle.raw_truncated or secret_truncated:
         notes: list[str] = []
         if bundle.shallow_clone:
             notes.append("shallow clone (use actions/checkout fetch-depth: 0)")
         if bundle.raw_truncated:
             notes.append("raw diff exceeded 4 MiB scan cap (file list still checked via numstat)")
+        if secret_truncated:
+            notes.append(f"secret alert list capped at 25; total {secret_count}")
         checks.append(
             PescoLiteCheck(
                 name="diff-integrity",
@@ -373,9 +435,42 @@ def evaluate_pesco_lite(
             "High-risk PR scope or secret warning; split the diff and audit sensitive "
             "hunks before approval."
         )
+    elif module_graph.cycles:
+        topology = TOPOLOGY_SEQUENTIAL_CHECKLIST
+        risk = RISK_HIGH
+        reason = (
+            "Circular dependency detected across modified modules; review the coupled cycle "
+            "together sequentially instead of splitting in parallel."
+        )
+    elif coupled_chain:
+        topology = TOPOLOGY_SEQUENTIAL_CHECKLIST
+        risk = (
+            RISK_HIGH
+            if (
+                zero_test_source_edit
+                or bundle.test_net_deletions > 0
+                or bundle.ci_files > 0
+                or ci_hazards_count > 0
+            )
+            else RISK_MEDIUM
+        )
+        reason = (
+            f"Strongly coupled multi-module chain ({module_count} modules, "
+            f"coupling={module_graph.coupling_density:.2f}, {len(module_graph.waves)} waves); "
+            "review dependency waves sequentially from leaf dependencies outward."
+        )
     elif bundle.size_label == "L" or module_count >= 3:
         topology = TOPOLOGY_PARALLEL_MODULE_SPLIT
-        risk = RISK_HIGH if (zero_test_source_edit or bundle.ci_files > 0) else RISK_MEDIUM
+        risk = (
+            RISK_HIGH
+            if (
+                zero_test_source_edit
+                or bundle.test_net_deletions > 0
+                or bundle.ci_files > 0
+                or ci_hazards_count > 0
+            )
+            else RISK_MEDIUM
+        )
         reason = (
             f"Multi-module or large change ({bundle.size_label}, {module_count} module(s)); "
             "review each module boundary in parallel, then verify cross-module integration."
@@ -383,12 +478,21 @@ def evaluate_pesco_lite(
     elif (
         bundle.size_label == "M"
         or zero_test_source_edit
+        or bundle.test_net_deletions > 0
         or bundle.ci_files > 0
+        or ci_hazards_count > 0
+        or bundle.shallow_clone
+        or bundle.raw_truncated
         or bundle.changed_files > 3
     ):
         topology = TOPOLOGY_SEQUENTIAL_CHECKLIST
-        risk = RISK_MEDIUM
-        if bundle.ci_files > 0:
+        risk = RISK_HIGH if ci_hazards_count > 0 else RISK_MEDIUM
+        if ci_hazards_count > 0:
+            reason = (
+                f"{ci_hazards_count} CI supply-chain hazard(s) detected; audit triggers, "
+                "permissions, pinned SHAs, and expression handling before approval."
+            )
+        elif bundle.ci_files > 0:
             reason = (
                 "CI/workflow files modified; review permissions, pinned action SHAs, "
                 "and token exposure before approval."
@@ -397,6 +501,16 @@ def evaluate_pesco_lite(
             reason = (
                 "Source changes without test updates; review implementation first, then "
                 "require explicit test verification."
+            )
+        elif bundle.test_net_deletions > 0:
+            reason = (
+                f"Net -{bundle.test_net_deletions} test line(s) deleted alongside source changes; "
+                "verify test assertions were not weakened."
+            )
+        elif bundle.shallow_clone or bundle.raw_truncated:
+            reason = (
+                "Incomplete diff visibility (shallow clone or truncated raw diff); "
+                "review full base-to-HEAD diff with fetch-depth: 0."
             )
         else:
             reason = (
@@ -411,7 +525,7 @@ def evaluate_pesco_lite(
             f"{module_count} module(s)); single-pass review is sufficient."
         )
 
-    stages = _build_review_stages(topology, modules, bundle)
+    stages = _build_review_stages(topology, modules, bundle, module_graph=module_graph)
     return PescoLiteAdvice(
         mode="local-lite",
         topology=topology,
@@ -421,4 +535,6 @@ def evaluate_pesco_lite(
         reason=reason,
         size_exceeded=size_exceeded,
         review_stages=stages,
+        module_graph=module_graph,
+        ci_hazards_count=ci_hazards_count,
     )

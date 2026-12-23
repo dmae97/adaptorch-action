@@ -159,6 +159,40 @@ def format_pr_guard_markdown(
         for alert in bundle.secret_alerts:
             loc = f"{alert.file}:{alert.line}"
             lines.append(f"| `{alert.rule}` | {_escape_md_code_cell(loc)} |")
+        if secret_total > len(bundle.secret_alerts):
+            lines.append(
+                f"\n> **Note:** Showing first `{len(bundle.secret_alerts)}` of `{secret_total}` secret alert(s)."
+            )
+    if bundle.ci_hazards:
+        lines.extend([
+            "",
+            "#### CI Supply-Chain Hazards",
+            "",
+            "| Rule | Location |",
+            "| --- | --- |",
+        ])
+        for hazard in bundle.ci_hazards:
+            loc = f"{hazard.file}:{hazard.line}"
+            lines.append(f"| `{hazard.rule}` | {_escape_md_code_cell(loc)} |")
+    if (
+        pesco_advice is not None
+        and pesco_advice.module_graph is not None
+        and (pesco_advice.module_graph.edges or pesco_advice.module_graph.cycles)
+    ):
+        mg = pesco_advice.module_graph
+        lines.extend([
+            "",
+            "#### Module Review Waves",
+            "",
+            f"Coupling density: `{mg.coupling_density:.2f}` · Edges: `{len(mg.edges)}` · Cycles: `{len(mg.cycles)}`",
+            "",
+        ])
+        if mg.cycles:
+            cycle_text = "; ".join(" <-> ".join(_escape_md_code_cell(m) for m in c) for c in mg.cycles)
+            lines.append(f"- **Circular dependencies:** {cycle_text}")
+        for idx, wave in enumerate(mg.waves, start=1):
+            targets = ", ".join(_escape_md_code_cell(m) for m in wave)
+            lines.append(f"- Wave `{idx}`: {targets}")
     if bundle.top_files:
         lines.extend([
             "",

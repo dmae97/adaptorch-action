@@ -58,6 +58,7 @@ def build_zero_source_receipt(
             "test_files": bundle.test_files,
             "docs_files": bundle.docs_files,
             "ci_files": bundle.ci_files,
+            "ci_hazards": max(len(bundle.ci_hazards), bundle.total_ci_hazards),
             "binary_files": bundle.binary_files,
             "submodule_files": bundle.submodule_files,
             "lockfiles_changed": bundle.lockfiles_changed,
@@ -77,6 +78,18 @@ def build_zero_source_receipt(
                 {"name": item.name, "status": item.status}
                 for item in advice.checks
             ],
+            **(
+                {
+                    "module_graph": {
+                        "edges_count": len(advice.module_graph.edges),
+                        "waves_count": len(advice.module_graph.waves),
+                        "cycles_count": len(advice.module_graph.cycles),
+                        "coupling_density": advice.module_graph.coupling_density,
+                    }
+                }
+                if advice.module_graph is not None
+                else {}
+            ),
         },
         "check_command": check_block,
     }

@@ -182,6 +182,15 @@ def _parse_finite_float(text: str) -> float:
     return value
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            fail("The run specification must not contain duplicate JSON keys.")
+        result[key] = value
+    return result
+
+
 def make_spec(prompt: str, spec_file: str, context_file: str) -> dict:
     if context_file and not prompt.strip():
         fail("context-file can only be used together with prompt.")
@@ -204,6 +213,7 @@ def make_spec(prompt: str, spec_file: str, context_file: str) -> dict:
 
         result = json.loads(
             raw_spec,
+            object_pairs_hook=_unique_json_object,
             parse_constant=reject_constant,
             parse_float=_parse_finite_float,
         )
@@ -314,11 +324,13 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
             fail_on_secrets=fail_on_secrets,
             max_pr_size=max_pr_size,
             fail_on_zero_tests=fail_on_zero_tests,
+            workspace=workspace_root(),
         )
     except ValueError as exc:
         fail(str(exc))
 
     secret_total = max(len(bundle.secret_alerts), bundle.total_secret_alerts)
+    ci_hazards_total = max(len(bundle.ci_hazards), bundle.total_ci_hazards)
     secret_blocked = fail_on_secrets and secret_total > 0
     check_failed = check_outcome is not None and check_outcome.exit_code != 0
     size_blocked = advice.size_exceeded
@@ -368,6 +380,7 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
     set_output(values, "deletions", str(bundle.deletions))
     set_output(values, "test-files", str(bundle.test_files))
     set_output(values, "ci-files", str(bundle.ci_files))
+    set_output(values, "ci-hazards", str(ci_hazards_total))
     set_output(values, "binary-files", str(bundle.binary_files))
     set_output(values, "secret-alerts", str(secret_total))
     if sarif_sha:
@@ -395,6 +408,17 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
             print(
                 f"::warning file={safe_file},line=1,title=AdaptOrch CI Workflow Touch::"
                 "CI/workflow definition modified; verify permissions and commit-SHA pinning.",
+                flush=True,
+            )
+        for hazard in bundle.ci_hazards:
+            safe_file = escape_annotation_prop(hazard.file)
+            safe_rule = escape_annotation_prop(hazard.rule)
+            safe_msg = escape_annotation_data(
+                f"CI supply-chain hazard detected ({hazard.rule})."
+            )
+            print(
+                f"::warning file={safe_file},line={hazard.line},"
+                f"title=AdaptOrch CI Hazard ({safe_rule})::{safe_msg}",
                 flush=True,
             )
         if bundle.shallow_clone:

@@ -131,7 +131,7 @@ outputs:
     description: Compact summary of ordered local PESCO-LITE structural guard checks.
     value: ${{ steps.run.outputs.pesco-checks }}
   pesco-plan-json:
-    description: Deterministic JSON review stage plan for CI automation or host-LLM handoff (keyless mode).
+    description: Deterministic JSON review stage plan with module coupling graph and wave order (keyless mode).
     value: ${{ steps.run.outputs.pesco-plan-json }}
   sarif-sha256:
     description: SHA-256 of the generated SARIF 2.1.0 file, when sarif-file is set.
@@ -181,6 +181,9 @@ outputs:
   ci-files:
     description: Count of modified CI/workflow or action definition files.
     value: ${{ steps.run.outputs.ci-files }}
+  ci-hazards:
+    description: Total count of detected CI/workflow supply-chain hazards.
+    value: ${{ steps.run.outputs.ci-hazards }}
   binary-files:
     description: Count of modified binary files detected via git numstat.
     value: ${{ steps.run.outputs.binary-files }}
