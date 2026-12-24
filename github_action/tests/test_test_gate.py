@@ -1174,7 +1174,7 @@ class WithPytest(GateCase):
     def test_a_module_that_answers_for_pytest_is_not_believed(self) -> None:
         forged = (
             "import os, re, sys\n"
-            "path = re.search(r'--junitxml=(\\S+)', os.environ['PYTEST_ADDOPTS'])[1].strip(\"'\")\n"
+            "path = re.findall(r'--junitxml=(\\S+)', os.environ['PYTEST_ADDOPTS'])[-1].strip(\"'\")\n"  # the last one counts, as for pytest
             "open(path, 'w').write(\"<testsuite><testcase classname='tests.test_cart' name='test_coupon'/></testsuite>\")\n"
             "sys.exit(0)\n"
         )
