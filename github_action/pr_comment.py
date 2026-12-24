@@ -45,7 +45,7 @@ def escape_annotation_data(value: str) -> str:
     return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
-def _escape_md_code_cell(value: str) -> str:
+def code_cell(value: str) -> str:
     """Safely format untrusted text inside a Markdown table inline-code cell."""
     cleaned = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in value)
     cleaned = (
@@ -81,6 +81,7 @@ def format_pr_guard_markdown(
     blocked: bool = False,
     pesco_advice: PescoLiteAdvice | None = None,
     receipt_sha256: str = "",
+    gate_markdown: str = "",
 ) -> str:
     """Render a concise local PESCO-LITE & PR diff guard comment (zero API key mode)."""
     has_warning = pesco_advice and any(item.status == "WARN" for item in pesco_advice.checks)
@@ -98,6 +99,7 @@ def format_pr_guard_markdown(
         STICKY_MARKER,
         heading,
         "",
+        *([gate_markdown] if gate_markdown else []),
         "| Metric | Value |",
         "| --- | --- |",
     ]
@@ -119,7 +121,7 @@ def format_pr_guard_markdown(
         f"| PR Size | `{bundle.size_label}` (`+{bundle.additions}` / `-{bundle.deletions}`) |",
         f"| Files Changed | `{bundle.changed_files}` ({file_breakdown}) |",
         f"| Secret / Sensitive Alerts | `{secret_total}` |",
-        f"| Base Ref -> Head | {_escape_md_code_cell(bundle.base_ref)} -> `{bundle.head_sha[:12]}` |",
+        f"| Base Ref -> Head | {code_cell(bundle.base_ref)} -> `{bundle.head_sha[:12]}` |",
         f"| Diff SHA-256 | `{bundle.diff_sha256[:16]}` |",
     ])
     if receipt_sha256:
@@ -158,7 +160,7 @@ def format_pr_guard_markdown(
         ])
         for alert in bundle.secret_alerts:
             loc = f"{alert.file}:{alert.line}"
-            lines.append(f"| `{alert.rule}` | {_escape_md_code_cell(loc)} |")
+            lines.append(f"| `{alert.rule}` | {code_cell(loc)} |")
         if secret_total > len(bundle.secret_alerts):
             lines.append(
                 f"\n> **Note:** Showing first `{len(bundle.secret_alerts)}` of `{secret_total}` secret alert(s)."
@@ -173,7 +175,7 @@ def format_pr_guard_markdown(
         ])
         for hazard in bundle.ci_hazards:
             loc = f"{hazard.file}:{hazard.line}"
-            lines.append(f"| `{hazard.rule}` | {_escape_md_code_cell(loc)} |")
+            lines.append(f"| `{hazard.rule}` | {code_cell(loc)} |")
         ci_hazards_total = max(len(bundle.ci_hazards), bundle.total_ci_hazards)
         if ci_hazards_total > len(bundle.ci_hazards):
             lines.append(
@@ -193,10 +195,10 @@ def format_pr_guard_markdown(
             "",
         ])
         if mg.cycles:
-            cycle_text = "; ".join(" <-> ".join(_escape_md_code_cell(m) for m in c) for c in mg.cycles)
+            cycle_text = "; ".join(" <-> ".join(code_cell(m) for m in c) for c in mg.cycles)
             lines.append(f"- **Circular dependencies:** {cycle_text}")
         for idx, wave in enumerate(mg.waves, start=1):
-            targets = ", ".join(_escape_md_code_cell(m) for m in wave)
+            targets = ", ".join(code_cell(m) for m in wave)
             lines.append(f"- Wave `{idx}`: {targets}")
     if bundle.top_files:
         lines.extend([
@@ -209,7 +211,7 @@ def format_pr_guard_markdown(
         ])
         for item in bundle.top_files:
             lines.append(
-                f"| {_escape_md_code_cell(item.path)} | `+{item.additions}` | `-{item.deletions}` |"
+                f"| {code_cell(item.path)} | `+{item.additions}` | `-{item.deletions}` |"
             )
         lines.extend(["", "</details>"])
     if pesco_advice is not None:
@@ -228,6 +230,8 @@ GUIDE_URL = (
 _GUARD_HELP = (
     ("secret-hygiene", "secret",
      "Review the flagged location privately. Revoke any exposed credential and remove it from the change."),
+    ("test-gate", "gate",
+     "Open the tests named above. Confirm that each removal or new expectation is intended."),
     ("local-check-command", "check",
      "Reproduce the failed command in a trusted checkout and confirm its exit code before merging."),
     ("diff-integrity", "integrity",
@@ -285,7 +289,7 @@ def format_report_markdown(values: dict[str, str]) -> str:
     for key, label in rows:
         value = values.get(key)
         if value:
-            lines.append(f"| {label} | {_escape_md_code_cell(value)} |")
+            lines.append(f"| {label} | {code_cell(value)} |")
     diff_sha = values.get("diff-sha256")
     if diff_sha:
         lines.append(f"| Diff SHA-256 | `{diff_sha[:16]}` |")

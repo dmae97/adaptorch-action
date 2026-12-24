@@ -27,6 +27,7 @@ def build_zero_source_receipt(
     *,
     check_outcome: CheckOutcome | None = None,
     blocked: bool = False,
+    test_gate: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Build a verifiable Zero-Source receipt containing zero source text or secrets."""
     check_block: dict[str, object] | None = None
@@ -92,6 +93,7 @@ def build_zero_source_receipt(
             ),
         },
         "check_command": check_block,
+        **({"test_gate": test_gate} if test_gate is not None else {}),
     }
     digest = _canonical_digest(body)
     return {**body, "receipt_sha256": digest}
@@ -121,6 +123,7 @@ def write_zero_source_receipt(
     *,
     check_outcome: CheckOutcome | None = None,
     blocked: bool = False,
+    test_gate: dict[str, object] | None = None,
 ) -> str:
     """Write canonical Zero-Source receipt JSON to *path* and return ``receipt_sha256``."""
     receipt = build_zero_source_receipt(
@@ -128,6 +131,7 @@ def write_zero_source_receipt(
         advice,
         check_outcome=check_outcome,
         blocked=blocked,
+        test_gate=test_gate,
     )
     raw = (json.dumps(receipt, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     with path.open("xb") as fh:

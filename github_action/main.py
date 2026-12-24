@@ -38,10 +38,15 @@ from git_diff import (
     collect_git_diff,
     format_diff_context,
     parse_pathspecs,
+    redact_secrets,
+    resolve_base_commit,
     run_check_command,
+    sanitized_check_env,
+    split_command,
 )
-from pesco_lite import evaluate_pesco_lite
+from pesco_lite import evaluate_pesco_lite, with_test_gate
 from pr_comment import (
+    code_cell,
     escape_annotation_data,
     escape_annotation_prop,
     format_pr_guard_markdown,
@@ -51,6 +56,8 @@ from pr_comment import (
 )
 from receipt import write_zero_source_receipt
 from sarif import write_sarif_file
+from test_gate import MAX_LISTED_TESTS, format_gate_markdown, gate_receipt, open_gate
+from test_gate import MODES as GATE_MODES
 
 MAX_INPUT_BYTES = 1024 * 1024
 MAX_PROMPT_BYTES = 64 * 1024
@@ -261,6 +268,21 @@ def _github_api_url() -> str:
     )
 
 
+def _waiver_label() -> str:
+    """The configured label, when adding it started this run.
+
+    A label stays on a pull request after a new push. Reading only the event that added it
+    ties the approval to the commit that a person looked at.
+    """
+    wanted = os.environ.get("AO_GATE_WAIVER_LABEL", "").strip()
+    try:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        added = event["label"]["name"] if event["action"] == "labeled" else ""
+    except (KeyError, OSError, TypeError, ValueError):
+        return ""
+    return wanted if wanted and wanted == added else ""
+
+
 def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
     """Zero-API-Key Local PESCO-LITE Advisor, PR Diff Guard, SARIF & Zero-Source Receipt."""
     diff_base_ref = os.environ.get("AO_DIFF_BASE_REF", "")
@@ -288,6 +310,11 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
     comment_on_pr = parse_bool("AO_COMMENT_ON_PR", default=True)
     github_token = os.environ.get("AO_GITHUB_TOKEN", "")
     github_api_url = _github_api_url()
+    gate_mode = os.environ.get("AO_TEST_GATE", "").strip().lower() or "off"
+    if gate_mode not in GATE_MODES:
+        fail("test-gate must be off, report, or enforce.")
+    if gate_mode != "off" and not check_command:
+        fail("test-gate needs a check-command that runs your tests.")
 
     sarif_target = workspace_path(sarif_file, new_file=True) if sarif_file else None
     receipt_target = workspace_path(receipt_file, new_file=True) if receipt_file else None
@@ -307,13 +334,37 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
         fail(str(exc))
 
     check_outcome = None
+    gate = None
     if check_command:
         try:
-            check_outcome = run_check_command(
-                workspace_root(),
-                check_command,
-                timeout_seconds=check_timeout,
-            )
+            if gate_mode == "off":
+                check_outcome = run_check_command(
+                    workspace_root(),
+                    check_command,
+                    timeout_seconds=check_timeout,
+                )
+            else:
+                with open_gate(
+                    workspace_root(),
+                    split_command(check_command),
+                    environment=sanitized_check_env(),
+                    timeout_seconds=check_timeout,
+                    pattern=os.environ.get("AO_TEST_REPORT", ""),
+                    prove=parse_bool("AO_TEST_PROOF", default=True),
+                ) as session:
+                    argv, settings = session.command()
+                    check_outcome = run_check_command(
+                        workspace_root(),
+                        check_command,
+                        timeout_seconds=check_timeout,
+                        extra_env=settings,
+                        argv=argv,
+                    )
+                    gate = session.judge(
+                        check_outcome.exit_code,
+                        resolve_base_commit(workspace_root(), diff_base_ref),
+                        waiver=_waiver_label(),
+                    )
         except ValueError as exc:
             fail(str(exc))
 
@@ -335,7 +386,10 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
     check_failed = check_outcome is not None and check_outcome.exit_code != 0
     size_blocked = advice.size_exceeded
     zero_test_blocked = fail_on_zero_tests and bundle.source_files > 0 and bundle.test_files == 0
-    blocked = secret_blocked or check_failed or size_blocked or zero_test_blocked
+    gate_blocked = gate is not None and gate.blocks(gate_mode)
+    if gate is not None:
+        advice = with_test_gate(advice, gate.verdict, gate.reasons, blocked=gate_blocked)
+    blocked = secret_blocked or check_failed or size_blocked or zero_test_blocked or gate_blocked
 
     sarif_sha = ""
     if sarif_target is not None:
@@ -345,6 +399,7 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
                 bundle,
                 advice,
                 fail_on_secrets=fail_on_secrets,
+                test_edits=gate.edits if gate is not None else (),
             )
         except OSError:
             fail("Could not write the requested SARIF file.")
@@ -358,6 +413,7 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
                 advice,
                 check_outcome=check_outcome,
                 blocked=blocked,
+                test_gate=gate_receipt(gate, gate_mode) if gate is not None else None,
             )
         except OSError:
             fail("Could not write the requested Zero-Source receipt file.")
@@ -389,6 +445,19 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
         set_output(values, "receipt-sha256", receipt_sha)
     if check_outcome is not None:
         set_output(values, "check-exit-code", str(check_outcome.exit_code))
+    if gate is not None:
+        for name, value in (
+            ("gate-verdict", gate.verdict),
+            ("gate-reasons", ",".join(gate.reasons)),
+            ("tests-executed", gate.executed),
+            ("tests-skipped", gate.skipped),
+            ("base-tests-gone", len(gate.lost())),
+            ("base-tests-changed", len(gate.changed)),
+            ("tests-edited", gate.edited),
+            ("tests-failing-before", None if gate.proven is None else len(gate.proven)),
+            ("gate-suite-runs", gate.suite_runs),
+        ):
+            set_output(values, name, "unknown" if value is None else str(value))
 
     if annotations_enabled:
         level = "error" if fail_on_secrets else "warning"
@@ -421,6 +490,15 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
                 f"title=AdaptOrch CI Hazard ({safe_rule})::{safe_msg}",
                 flush=True,
             )
+        for edit in gate.edits[:MAX_LISTED_TESTS] if gate is not None else ():
+            what = edit.what.partition(" ")[0]
+            place = f"file={escape_annotation_prop(edit.path)}," if edit.path else ""
+            place += f"line={edit.line}," if edit.path and what != "removed" else ""
+            print(
+                f"::warning {place}title={escape_annotation_prop(edit.title())}::"
+                f"{escape_annotation_data(edit.test)}",
+                flush=True,
+            )
         if bundle.shallow_clone:
             print(
                 "::warning title=AdaptOrch Shallow Clone::"
@@ -434,6 +512,9 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
         blocked=blocked,
         pesco_advice=advice,
         receipt_sha256=receipt_sha,
+        gate_markdown=format_gate_markdown(
+            gate, gate_mode, code_cell, lambda text: redact_secrets(text, (github_token,)),
+        ) if gate is not None else "",
     )
     summary_holder.append(markdown)
 
@@ -473,6 +554,8 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
             f"{bundle.source_files} source file(s) changed with 0 test files updated "
             "(fail-on-zero-tests is enabled)."
         )
+    if gate_blocked and gate is not None:
+        fail(f"The test gate says {gate.verdict} ({', '.join(gate.reasons)}). See the job summary.")
 
 
 def execute(values: dict[str, str], summary_holder: list[str]) -> None:

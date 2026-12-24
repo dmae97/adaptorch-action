@@ -17,7 +17,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -697,6 +697,18 @@ def _resolve_diff_range(
     raise ValueError("Could not read git diff from workspace; check actions/checkout step.")
 
 
+def resolve_base_commit(workspace: Path, base_ref: str = "") -> str:
+    """The commit where this change left its base, or an empty string when git cannot tell."""
+    _label, range_args, _shallow = _resolve_diff_range(workspace, base_ref=base_ref)
+    if not range_args:
+        return ""
+    ref = range_args[0].removesuffix("...HEAD")
+    merge_base = _run_git(workspace, ["merge-base", ref, "HEAD"])
+    if merge_base.returncode == 0 and merge_base.stdout.strip():
+        return merge_base.stdout.split()[0]
+    return ""
+
+
 def _collect_numstat(
     workspace: Path,
     *,
@@ -1225,7 +1237,7 @@ def format_diff_context(bundle: GitDiffBundle) -> str:
     return "\n".join(header)
 
 
-def _sanitized_check_env() -> dict[str, str]:
+def sanitized_check_env() -> dict[str, str]:
     """Strip action credentials and GitHub tokens before running untrusted PR check commands."""
     return {
         key: value
@@ -1234,13 +1246,8 @@ def _sanitized_check_env() -> dict[str, str]:
     }
 
 
-def run_check_command(
-    workspace: Path,
-    command: str,
-    *,
-    timeout_seconds: int = DEFAULT_CHECK_TIMEOUT_SECONDS,
-) -> CheckOutcome:
-    """Execute one optional check command with shell=False, stripped secret env, and bounded hashing."""
+def split_command(command: str) -> list[str]:
+    """Split one command for shell=False. Refuses shell operators and substitution."""
     stripped = command.strip()
     if not stripped:
         raise ValueError("check-command must not be empty.")
@@ -1259,10 +1266,22 @@ def run_check_command(
         raise ValueError("check-command has invalid shell quoting.") from exc
     if not argv or any(token in UNSAFE_SHELL_TOKENS for token in argv):
         raise ValueError("check-command must be a single command without shell operators.")
+    return argv
 
+
+def run_check_command(
+    workspace: Path,
+    command: str,
+    *,
+    timeout_seconds: int = DEFAULT_CHECK_TIMEOUT_SECONDS,
+    extra_env: Mapping[str, str] | None = None,
+    argv: list[str] | None = None,
+) -> CheckOutcome:
+    """Execute one optional check command with shell=False, stripped secret env, and bounded hashing."""
+    argv = split_command(command) if argv is None else argv
     started = time.monotonic()
     digest = hashlib.sha256()
-    child_env = _sanitized_check_env()
+    child_env = {**sanitized_check_env(), **(extra_env or {})}
     try:
         proc = subprocess.Popen(
             argv,
@@ -1313,7 +1332,7 @@ def run_check_command(
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     return CheckOutcome(
-        command=stripped,
+        command=command.strip(),
         exit_code=exit_code,
         duration_ms=elapsed_ms,
         stdout_sha256=digest.hexdigest(),

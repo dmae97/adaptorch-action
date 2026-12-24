@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 from git_diff import GitDiffBundle
 from pesco_lite import PescoLiteAdvice
+from test_gate import Edit
 
 SARIF_SCHEMA = (
     "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json"
@@ -54,6 +56,13 @@ _RULES: tuple[dict[str, object], ...] = (
         "properties": {"tags": ["maintainability", "testing", "adaptorch"]},
     },
     {
+        "id": "adaptorch/base-test-changed",
+        "name": "BaseTestChanged",
+        "shortDescription": {"text": "A test of the base fails on the new code and was rewritten, skipped, removed or left out."},
+        "defaultConfiguration": {"level": "warning"},
+        "properties": {"tags": ["maintainability", "testing", "adaptorch"]},
+    },
+    {
         "id": "adaptorch/diff-integrity",
         "name": "DiffIntegrityNotice",
         "shortDescription": {"text": "Shallow git clone, raw diff truncation, or capped alert list limited scanning visibility."},
@@ -84,6 +93,7 @@ def build_sarif_log(
     advice: PescoLiteAdvice,
     *,
     fail_on_secrets: bool = True,
+    test_edits: Sequence[Edit] = (),
 ) -> dict[str, object]:
     """Construct a schema-valid SARIF 2.1.0 log containing zero raw secrets."""
     results: list[dict[str, object]] = []
@@ -176,6 +186,20 @@ def build_sarif_log(
                 "partialFingerprints": _fingerprint("adaptorch/test-net-deletion", first_test, 1),
             })
 
+    for edit in test_edits:
+        if edit.path:
+            what = edit.what.partition(" ")[0]
+            line = 1 if what == "removed" else edit.line
+            results.append({
+                "ruleId": "adaptorch/base-test-changed",
+                "level": "warning",
+                "message": {
+                    "text": f"{edit.title()}. It does not pass on the new code as the base has it, so check the edit."
+                },
+                "locations": _location(edit.path, line),
+                "partialFingerprints": _fingerprint("adaptorch/base-test-changed", edit.path, line, edit.test),
+            })
+
     secret_truncated = bundle.total_secret_alerts > len(bundle.secret_alerts)
     ci_hazards_truncated = bundle.total_ci_hazards > len(bundle.ci_hazards)
     if bundle.shallow_clone or bundle.raw_truncated or secret_truncated or ci_hazards_truncated:
@@ -227,9 +251,10 @@ def write_sarif_file(
     advice: PescoLiteAdvice,
     *,
     fail_on_secrets: bool = True,
+    test_edits: Sequence[Edit] = (),
 ) -> str:
     """Write canonical SARIF 2.1.0 JSON to *path* and return its SHA-256 hex digest."""
-    payload = build_sarif_log(bundle, advice, fail_on_secrets=fail_on_secrets)
+    payload = build_sarif_log(bundle, advice, fail_on_secrets=fail_on_secrets, test_edits=test_edits)
     raw = (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     with path.open("xb") as fh:
         fh.write(raw)

@@ -1,0 +1,2140 @@
+"""Test gate: judge a change by the tests that ran, and by the tests of its base.
+
+An exit code of 0 says that a process ended well. It does not say that a test ran. The gate
+reads the report of the check command. It then runs the same command on the new code with the
+test files of the base, and compares the two runs test by test. If the change adds or edits
+tests, it also runs them on the old code, to see which of them fail without the change.
+
+It reports facts about a change. It does not prove that the change is correct.
+Stdlib only. Nothing leaves the machine.
+
+The Action imports this file. It also runs alone, on the files as they are on disk:
+
+    python test_gate.py                                  # finds the base and the command
+    python test_gate.py --base origin/main -- npm test
+
+Exit codes: 0 PASS, 1 FAIL, 2 HOLD or REVIEW, 3 the gate itself could not run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import difflib
+import doctest
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import warnings
+import xml.etree.ElementTree as ET
+from bisect import bisect_left
+from collections import Counter
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from fnmatch import fnmatchcase
+from functools import lru_cache
+from importlib.metadata import distributions
+from itertools import islice, zip_longest
+from pathlib import Path, PurePosixPath
+from typing import IO
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
+
+MODES = ("off", "report", "enforce")
+MAX_REPORT_BYTES = 32 * 1024 * 1024
+MAX_LISTED_TESTS = 10
+MAX_SHOWN_EDITS = 5
+MAX_SHOWN_LINES = 12
+MAX_COMPARED_TESTS = 200  # when a rename is looked for
+# New tests can hang or eat all memory on the old code, because that is what the change repaired.
+MIN_PROOF_SECONDS = 60
+MIN_PROOF_BYTES = 2 * 1024**3
+
+# A folder with such a name belongs to the tests, with the data, mocks and snapshots in it.
+_JUDGE_DIR = re.compile(
+    r"(?:[Tt]ests?|__tests__|specs?|testdata|test[-_]data|__(?:fixtures|mocks|snapshots)__"
+    r"|.+-snapshots|.+\.(?:Unit|Integration|Functional)?Tests?)\Z"
+)
+_JUDGE_NAME = re.compile(
+    r"(?:test_[^/]*\.py|[^/]*_test\.(?:py|go)|[^/]*\.(?:test|spec|cy|e2e|e2e-spec)\.[cm]?[jt]sx?"
+    r"|[^/]*\.(?:snap|ambr|golden)|[^/]*\.approved\.[^/]*"
+    r"|conftest\.py|\.?pytest\.(?:ini|toml)|tox\.ini|setup\.cfg|pyproject\.toml|noxfile\.py"
+    r"|(?:vitest|jest|playwright|cypress|karma|ava)\.(?:config|conf|setup|workspace)\.(?:[cm]?[jt]sx?|json)"
+    r"|\.mocharc\.(?:[cm]?js|jsonc?|ya?ml)|phpunit\.xml(?:\.dist)?|\.rspec"
+    r"|(?:GNU)?[Mm]akefile|\.?justfile|Taskfile\.ya?ml"
+    # Python loads these before the first test, so a new one could answer for pytest.
+    r"|(?:sitecustomize|usercustomize|pytest|_pytest|pluggy)\.py)\Z"
+)
+_JUDGE_PACKAGES = frozenset({"pytest", "_pytest", "pluggy"})
+# A project can call its test files what it likes. These say so, and unittest has its own rule.
+_PYTEST_SETTINGS = frozenset(
+    {".pytest.ini", ".pytest.toml", "pyproject.toml", "pytest.ini", "pytest.toml", "setup.cfg", "tox.ini"}
+)
+_PYTHON_FILES = re.compile(r"\bpython_files\b[\"']?[ \t]*=[ \t]*(\[[^\]]*\]|[^\n]*(?:\n[ \t]+[^\n]*)*)")
+_UNITTEST = frozenset({"django-admin", "manage.py", "unittest", "xmlrunner"})
+_TEST_NAME = re.compile(r"(?:test_.*|.*_test)\.py\Z")
+_TEST_FUNCTION = re.compile(r"^\s*(?:async\s+)?def\s+test", re.MULTILINE)
+_SCRIPT = re.compile(r"\.[cm]?[jt]sx?\Z")
+_VITE_TESTS = re.compile(r"\btest\s*:\s*[\w{(]")
+# Files that hold data. A test may read one as its expected output, wherever it lies.
+_DATA = re.compile(r"\.(?:csv|html?|jsonl?|out|sql|svg|tsv|txt|xml|ya?ml)\Z")
+_CODE = re.compile(
+    r"\.(?:[cm]?[jt]sx?|cc?|cpp|cs|cxx|exs?|go|hh?|hpp|java|kts?|php|pyi?|pyx|rb|rs|scala|sh|svelte|swift|vue)\Z"
+)
+# What makes a runner write one entry for each test, next to what it prints.
+_FLAGS = {
+    "bun": ("--reporter=junit", "--reporter-outfile={xml}"),
+    "deno": ("--junit-path={xml}",),
+    "jest": ("--json", "--outputFile={json}"),
+    "mocha": ("--reporter=xunit", "--reporter-option=output={xml}"),
+    "vitest": ("--reporter=default", "--reporter=json", "--outputFile.json={json}"),
+}
+# Tests that live inside a code file: a test module in Rust, and in-source tests of Vitest.
+_INSIDE = re.compile(r"^[ \t]*(?:#\[cfg\(test\)\]|if\s*\(\s*import\.meta\.vitest)", re.MULTILINE)
+_DOCTEST = re.compile(r"\w+(?:\.\w+)+\Z")
+# A test that its own source skips is skipped on every code, so nobody has to run the base for it.
+_ALWAYS_SKIPPED = re.compile(
+    r"\b(?:it|test|describe|suite|mark|unittest)\.(?:skip|todo|ignore)\b|\bx(?:it|test)\b|\b(?:skip|todo): true\b"
+)
+MAX_NAMED_TESTS = 100
+# A command that sets its own report keeps it. Two such settings do not go together.
+_OWN_REPORT = re.compile(r"--(?:json|junit-path|outputFile|reporter-(?:option|outfile)|test-reporter)\b|-O\Z")
+_MANAGERS = frozenset({"bun", "npm", "pnpm", "yarn"})
+_LAUNCHERS = _MANAGERS | {"bunx", "c8", "cross-env", "dlx", "env", "exec", "npx", "nyc", "pnpx", "run", "x"}
+# What package.json says about running tests. The rest of the file belongs to the change.
+_JUDGE_KEYS = ("scripts", "jest", "vitest", "mocha", "ava", "tap", "nyc", "c8")
+_UNSAFE_XML = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
+_RANK = {"passed": 0, "skipped": 1, "error": 2, "failed": 3}
+# Folders that hold installed or built things. Nothing in them is carried into a copy.
+_NOT_CARRIED = frozenset(
+    {".git", ".nox", ".tox", ".venv", "__pycache__", "build", "dist", "env", "node_modules", "venv"}
+)
+_CARRIED_SUFFIXES = frozenset({".py", ".pyd", ".so"})
+_TOKENS = frozenset({"GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"})
+MAX_CARRIED_FILES = 2_000
+# An error is a test that could not run, such as a file that does not import.
+_OUTCOMES = (("failure", "failed"), ("error", "error"), ("skipped", "skipped"))
+
+
+class ReplayError(Exception):
+    """The tests of the base could not be compared. The message is safe to print."""
+
+    def __init__(self, message: str, said: str = ""):
+        super().__init__(message)
+        self.said = said  # What the run printed last. It comes from the project, so it needs escaping.
+
+
+@dataclass(frozen=True)
+class Edit:
+    """What the change did to a test of the base. It points a person to the lines to read."""
+
+    test: str
+    what: str  # rewritten, rewritten around, renamed, skipped, removed or left out
+    path: str = ""
+    line: int = 0  # in the new file, or in the old one for a removed test
+    lines: tuple[str, ...] = ()  # "-" and what was there, "+" and what is there now
+    others: tuple[str, ...] = ()  # when the test itself is the same: what else changed around it
+    names: tuple[str, ...] = ()  # every test that this entry stands for
+
+    def title(self) -> str:
+        """What happened, without a name that comes from source."""
+        if self.what == "unable to load":
+            return "Tests of the base do not load on the new code"
+        if self.what == "rewritten around":
+            return "A test of the base passes only with what this change edits here"
+        return f"Test of the base was {self.what.partition(' to ')[0]}"
+
+
+@dataclass(frozen=True)
+class GateResult:
+    """What the gate saw. ``None`` stands for a number that nobody knows, never for 0."""
+
+    verdict: str  # PASS, REVIEW, HOLD or FAIL
+    reasons: tuple[str, ...]
+    executed: int | None = None
+    skipped: int | None = None
+    suite_runs: int = 1
+    gone: tuple[str, ...] = ()
+    changed: tuple[str, ...] = ()
+    hidden_failures: tuple[str, ...] = ()
+    silenced: tuple[str, ...] = ()  # pass on the base, and the new code makes them skip
+    unrun: int | None = None
+    flaky: int = 0
+    new_skipped: tuple[str, ...] = ()  # shown, never held against the change
+    replay_note: str = ""
+    replay_said: str = ""  # comes from the project, so it needs escaping
+    waiver: str = ""
+    failing: tuple[str, ...] = ()  # in the run of the change itself
+    edited: int | None = None  # tests that this change adds or edits
+    proven: tuple[str, ...] | None = None  # those of them that fail on the old code
+    proof_note: str = ""  # why nobody knows
+    edits: tuple[Edit, ...] = ()
+
+    def lost(self) -> tuple[str, ...]:
+        """Tests of the base that this change stops from saying anything."""
+        return self.gone + self.hidden_failures + self.silenced
+
+    def blocks(self, mode: str) -> bool:
+        if mode != "enforce" or self.verdict == "PASS":
+            return False
+        return self.verdict == "FAIL" or not self.waiver
+
+
+def _is_judge(path: PurePosixPath, named: frozenset[PurePosixPath] = frozenset()) -> bool:
+    """Files that decide what a test run means: tests, settings, and what starts the tests."""
+    folders = path.parts[:-1]
+    top = folders[1:2] if folders[:1] == ("src",) else folders[:1]
+    return bool(
+        any(map(_JUDGE_DIR.match, folders)) or _JUDGE_NAME.match(path.name)
+        or _JUDGE_PACKAGES.intersection(top) or path in named
+    )
+
+
+@dataclass(frozen=True)
+class Judges:
+    """The files that decide what a run of one project means. ``path in judges`` asks about one of them."""
+
+    named: frozenset[PurePosixPath] = frozenset()  # the command, the settings or the report point to them
+    code: frozenset[PurePosixPath] = frozenset()  # code that has the name of a test
+
+    def __contains__(self, path: PurePosixPath) -> bool:
+        return path not in self.code and _is_judge(path, self.named)
+
+
+def _named_files(argv: list[str]) -> frozenset[PurePosixPath]:
+    """The scripts and modules of the project that the command itself names."""
+    named = {PurePosixPath(word) for word in argv[:4] if not word.startswith("-")}
+    for flag, module in zip(argv, argv[1:]):
+        if flag == "-m":
+            path = PurePosixPath(*module.split("."))
+            named |= {path.with_suffix(".py"), path / "__main__.py", PurePosixPath("src") / path / "__main__.py"}
+    if {"inv", "invoke"}.intersection(path.name for path in named):
+        named |= {PurePosixPath("tasks.py"), PurePosixPath("tasks/__init__.py")}
+    return frozenset(path for path in named if path.parts and not path.is_absolute() and ".." not in path.parts)
+
+
+def _text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _matches(name: PurePosixPath, pattern: str) -> bool:
+    return fnmatchcase(f"/{name}", f"*/{pattern}") if "/" in pattern else fnmatchcase(name.name, pattern)
+
+
+def _test_files(base: Path, tree: Path, argv: list[str], ran: Iterable[str]) -> frozenset[PurePosixPath]:
+    """Files that judge although neither their name nor their folder says so.
+
+    The settings of the base name test files, as Django projects do with tests.py. A test in
+    *ran*, the report of the change, tells which file holds it. A file that the project uses
+    as code stays with the change, whatever it is called.
+    """
+    files = [PurePosixPath(name) for name in _names(base, links=False)]
+    modules = {path for path in files if path.suffix == ".py"}
+    texts = [*argv, *(_text(base / path) for path in files if path.name in _PYTEST_SETTINGS)]
+    patterns = {
+        word
+        for text in texts
+        for match in _PYTHON_FILES.finditer(re.sub(r"[#;].*", "", text))
+        for word in re.findall(r"[^\s\"',\[\]]+", match[1])
+    }
+    if _UNITTEST.intersection(PurePosixPath(word).name for word in argv):
+        patterns.add("test*.py")
+    # A pattern such as "*.py" does not tell tests from code.
+    patterns = {word for word in patterns if not _matches(PurePosixPath("x/a.py"), word)}
+    declared = {
+        name for name in modules
+        if any(_matches(name, word) for word in patterns) and _TEST_FUNCTION.search(_text(base / name))
+    }
+    seen, scripts = set(), set()
+    owners = {(owner, "" if _SCRIPT.search(owner) else _stem(title)) for owner, _, title in (test.partition("::") for test in ran)}
+    for owner, title in owners:
+        if _SCRIPT.search(owner):  # Vitest names a test by its file. Some files hold code and tests.
+            path = PurePosixPath(owner)
+            inside = not path.is_absolute() and ".." not in path.parts and (base / path).is_file()
+            if inside and "import.meta.vitest" not in _text(base / path):
+                scripts.add(path)
+            continue
+        parts = owner.split(".")[:32]  # pytest: folders, module and classes
+        for end in range(len(parts), 0, -1):
+            path = PurePosixPath("/".join(parts[:end]) + ".py")
+            if path in seen:
+                break
+            if path in modules:
+                # A linter reports code files as if they held a test. They do not define it.
+                holder = rf"\bclass\s+{re.escape(parts[end])}\b" if end < len(parts) else rf"\bdef\s+{re.escape(title)}\s*\("
+                if re.search(holder, _text(base / path)):
+                    seen.add(path)
+                break
+    declared, seen = ({name for name in names if not _is_judge(name)} for names in (declared, seen))
+    if declared:  # Test files may share helpers. Code never imports a test file.
+        declared -= _imported(base, {name for name in modules - declared if not _is_judge(name)}, declared)
+    if seen - declared:
+        seen -= _imported(base, modules, seen - declared)
+    for root in (base, tree):
+        # The settings of Vitest can be a part of those for the build.
+        settings = (name for name in _names(root, links=False) if name.rpartition("/")[2].startswith("vite.config."))
+        scripts |= {PurePosixPath(name) for name in settings if _VITE_TESTS.search(_text(root / name))}
+    return frozenset(declared | seen | scripts)
+
+
+def _imported(base: Path, importers: Iterable[PurePosixPath], wanted: set[PurePosixPath]) -> set[PurePosixPath]:
+    """Those of *wanted* that one of the other *importers* imports."""
+    found: set[PurePosixPath] = set()
+    named = re.compile(rf"\b(?:{'|'.join(sorted({re.escape(path.stem) for path in wanted}))})\b")
+    for name in importers:
+        text = _text(base / name)
+        if not wanted or not named.search(text):  # Most files do not have to be parsed.
+            continue
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # Old code can hold odd escapes.
+                nodes = list(ast.walk(ast.parse(text)))
+        except (MemoryError, RecursionError, SyntaxError, ValueError):
+            continue
+        for node in nodes:
+            if isinstance(node, ast.Import):
+                level, targets = 0, [alias.name.split(".") for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                level, lead = node.level, node.module.split(".") if node.module else []
+                targets = [lead, *([*lead, alias.name] for alias in node.names)]
+            else:
+                continue
+            roots = [PurePosixPath("."), PurePosixPath("src"), name.parent] if not level else list(name.parents)[level - 1:level]
+            found |= {
+                path for root in roots for target in targets if target
+                if (path := root.joinpath(*target[:-1], f"{target[-1]}.py")) in wanted and path != name
+            }
+    return found
+
+
+def _called_tests(base: Path, tree: Path) -> frozenset[PurePosixPath]:
+    """Python code with the name of a test, such as a module test_client.py that the project imports.
+
+    The base decides about each file that it holds, so a change cannot turn a test into code.
+    """
+    found: set[PurePosixPath] = set()
+    for root in (base, tree):
+        files = {PurePosixPath(name) for name in _names(root) if name.endswith(".py")}
+        likely = {
+            name for name in files
+            if _TEST_NAME.match(name.name) and not any(map(_JUDGE_DIR.match, name.parts[:-1]))
+            and (root is base or not (base / name).exists())
+        }
+        if likely:
+            found |= _imported(root, {name for name in files if not _is_judge(name)}, likely)
+    return frozenset(found)
+
+
+def _data_files(base: Path, tree: Path, judges: Judges) -> frozenset[PurePosixPath]:
+    """Changed data that a test of the base names and no code names, such as expected output."""
+    data, tests, code = [], [], []
+    for name in map(PurePosixPath, _names(base, links=False)):
+        path = base / name
+        if name in judges:
+            tests += [path] if _CODE.search(path.name) else []
+        elif _CODE.search(path.name):
+            code.append(path)
+        elif len(name.parts) > 1 and _DATA.search(path.name) and not _same(path, tree / name):
+            data.append(name)
+    if not data:
+        return frozenset()
+    asked, used = ("\n".join(map(_text, paths)) for paths in (tests, code))
+
+    def names(text: str, path: PurePosixPath) -> bool:
+        folder = re.escape(path.parent.name)
+        return bool(re.search(rf"(?<![\w.-]){re.escape(path.name)}(?![\w-])|[\"'`/]{folder}[\"'`/]", text))
+
+    return frozenset(path for path in data if names(asked, path) and not names(used, path))
+
+
+def _same(one: Path, other: Path) -> bool:
+    """Whether two files are alike. A missing file is like another missing file."""
+    if one.is_symlink() or other.is_symlink():
+        return one.is_symlink() and other.is_symlink() and os.readlink(one) == os.readlink(other)
+    if not one.is_file() or not other.is_file():
+        return one.exists() == other.exists() and not one.exists()
+    return one.stat().st_size == other.stat().st_size and one.read_bytes() == other.read_bytes()
+
+
+def parse_junit(data: bytes, root: Path) -> dict[str, str] | None:
+    """Outcome per test. ``None`` when the report cannot be trusted or read."""
+    if len(data) > MAX_REPORT_BYTES or _UNSAFE_XML.search(data):
+        return None
+    try:
+        tree = ET.fromstring(data)
+    except (ET.ParseError, ValueError, RecursionError):
+        return None
+    found: list[tuple[str, str, str]] = []
+    waiting = [(tree, "")]
+    while waiting:
+        node, suite = waiting.pop()
+        kind = node.tag.rpartition("}")[2]
+        if kind != "testcase":
+            if kind == "testsuite":
+                suite = " > ".join(filter(None, (suite, node.get("name", ""))))
+            waiting.extend((child, suite) for child in node)
+            continue
+        kinds = {child.tag.rpartition("}")[2]: child.get("type") for child in node}
+        outcome = next((name for tag, name in _OUTCOMES if tag in kinds), "passed")
+        if kinds.get("skipped") == "todo":  # node:test runs these and lets them fail.
+            outcome = "skipped"
+        owner = node.get("classname", "")
+        # node:test calls every class "test". Only the suites tell its tests apart.
+        found.append((suite if owner == "test" and suite else owner, node.get("name", ""), outcome))
+    return _by_name(found, root)
+
+
+def parse_json(data: bytes, root: Path) -> dict[str, str] | None:
+    """Outcome per test from the JSON of Jest and Vitest, or from the events of go test."""
+    text = data[:MAX_REPORT_BYTES + 1].decode("utf-8", "replace")
+    if len(data) > MAX_REPORT_BYTES:
+        return None
+    found: list[tuple[str, str, str]] = []
+    try:
+        try:
+            whole = json.loads(text)
+        except ValueError:  # go test writes one object in each line.
+            whole = None
+        if isinstance(whole, dict) and "testResults" in whole:
+            for suite in whole["testResults"]:
+                states = []
+                for case in suite["assertionResults"]:
+                    # jest --collectTests calls a test passed that it only listed.
+                    state = "skipped" if case.get("wouldRun") else case["status"]
+                    states.append(state if state in {"passed", "failed"} else "skipped")
+                    found.append((suite["name"], " > ".join([*case.get("ancestorTitles", ()), case["title"]]), states[-1]))
+                if suite["status"] == "failed" and "failed" not in states:
+                    found.append((suite["name"], "", "error"))
+        else:
+            for event in (json.loads(line) for line in text.splitlines() if line.startswith("{")):
+                state = {"pass": "passed", "fail": "failed", "skip": "skipped"}.get(event.get("Action"), "")
+                if state and event.get("Test"):
+                    found.append((event["Package"], event["Test"], state))
+                elif state == "failed":  # A package that does not build, or one with a failed test.
+                    found.append((event["Package"], "", "error"))
+    except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
+        return None
+    return _by_name(found, root)
+
+
+def _by_name(found: Iterable[tuple[str, str, str]], root: Path) -> dict[str, str]:
+    """The worst outcome of each name, without the folder of the run in it."""
+    prefixes = sorted({text for path in (root, root.resolve()) for text in (str(path), path.as_posix())}, key=len, reverse=True)
+    tests: dict[str, str] = {}
+    for owner, title, outcome in found:
+        name = f"{owner}::{title}"
+        for prefix in prefixes:  # Some runners name tests by absolute path.
+            name = name.replace(f"{prefix}/", "").replace(f"{prefix}\\", "").replace(prefix, "")
+        file = name.partition("::")[0]
+        if "\\" in file and _SCRIPT.search(file):  # Jest on Windows
+            name = file.replace("\\", "/") + name[len(file):]
+        name = _ADDRESS.sub("0x", name)
+        if _RANK[outcome] >= _RANK.get(tests.get(name, "passed"), 0):
+            tests[name] = outcome
+    return tests
+
+
+def _runner(words: list[str], tree: Path, script: bool = False) -> str:
+    """The test runner behind a command. Empty when nothing is known about it."""
+    names = [PurePosixPath(word).name.partition("@")[0] for word in words]
+    if script and names[:1] == ["npm"]:  # npm would keep the options for itself.
+        return ""
+    for at, name in enumerate(names):
+        test = names[at + 1:at + 2] == ["test"]
+        found = {"go": "go", "react-scripts": "jest", "bun": "bun", "deno": "deno"}.get(name, "") if test else ""
+        if name in {"jest", "mocha", "vitest"}:
+            found = name
+        elif name in {"node", "tsx"} and "--test" in words[at:]:
+            found = "node"
+        if found:
+            return "" if any(map(_OWN_REPORT.match, words[at:])) else found
+        if name not in _LAUNCHERS and not words[at].startswith("-") and "=" not in words[at]:
+            break
+    if script or not _MANAGERS.intersection(names[:1]):
+        return ""
+    wanted = next((name for name in names[1:] if name not in {"run", "run-script"} and not name.startswith("-")), "")
+    # What follows the last && gets the options that a manager adds to a script.
+    last = _scripts(tree).get({"t": "test", "tst": "test"}.get(wanted, wanted), "").rpartition("&&")[2]
+    try:
+        return "" if re.search(r"[|;<>&]", last) else _runner(shlex.split(last), tree, script=True)
+    except ValueError:
+        return ""
+
+
+def _scripts(tree: Path) -> dict[str, str]:
+    try:
+        scripts = json.loads(_text(tree / "package.json"))["scripts"]
+        return {name: text for name, text in scripts.items() if isinstance(text, str)}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return {}
+
+
+def _reporting(argv: list[str], tree: Path, target: Path) -> tuple[list[str], dict[str, str]]:
+    """The command and the environment that leave a report at *target*, with nothing to set up."""
+    xml, data = target.with_suffix(".xml"), target.with_suffix(".json")
+    names = [PurePosixPath(word).name for word in argv]
+    runner = _runner(argv, tree)
+    if runner == "go" and "go" in names:
+        at = names.index("go") + 2
+        wrapper = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--go-report", str(data)]
+        return [*wrapper, *argv[:at], "-json", *argv[at:]], {}
+    if ("-m", "unittest") in zip(argv, argv[1:]):
+        at = argv.index("unittest")
+        return [*argv[:at - 1], str(Path(__file__).resolve()), "--unittest-report", str(xml), *argv[at + 1:]], {}
+    if runner == "node":  # Options behind the name of a file would go to that file.
+        ways = ("--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit")
+        place = f"--test-reporter-destination={xml.as_posix()}"
+        options = [os.environ.get("NODE_OPTIONS", ""), *ways, f'"{place}"' if " " in place else place]
+        return argv, {"NODE_OPTIONS": " ".join(filter(None, options))}
+    if runner in _FLAGS:
+        dashes = ["--"] if names[0] == "npm" and "--" not in argv else []
+        return [*argv, *dashes, *(flag.format(xml=xml, json=data) for flag in _FLAGS[runner])], {}
+    inherited = os.environ.get("PYTEST_ADDOPTS", "")
+    return argv, {"PYTEST_ADDOPTS": f"{inherited} --junitxml={_quoted(xml)}".strip()}
+
+
+def _go_report(target: str, argv: list[str]) -> int:
+    """Run go test -json, keep its events and print what go test alone would print."""
+    held: dict[tuple[object, object], list[str]] = {}
+    with open(target, "wb") as file, subprocess.Popen(argv, stdout=subprocess.PIPE) as process:
+        for line in process.stdout or ():
+            file.write(line)
+            try:
+                event = json.loads(line)
+                key, text = (event.get("Package"), event.get("Test")), str(event.get("Output", ""))
+            except (AttributeError, ValueError):
+                key, text, event = (None, None), line.decode("utf-8", "replace"), {}
+            if key[1] is None:
+                sys.stdout.write(text)
+                continue
+            held.setdefault(key, []).append(text)
+            if event.get("Action") == "fail":
+                sys.stdout.write("".join(held.pop(key)))
+    return process.returncode
+
+
+def _unittest_report(target: str, args: list[str]) -> None:
+    """Do what python -m unittest does, and write one entry for each test. Runs in the Python of the project."""
+    import unittest
+
+    outcomes: dict[str, str] = {}
+
+    class Result(unittest.TextTestResult):
+        def _note(self, test: object, outcome: str) -> None:
+            name = getattr(test, "id", lambda: str(test))()
+            if _RANK[outcome] >= _RANK[outcomes.get(name, "passed")]:
+                outcomes[name] = outcome
+
+        def addSuccess(self, test):  # type: ignore[no-untyped-def]
+            super().addSuccess(test)
+            self._note(test, "passed")
+
+        def addFailure(self, test, err):  # type: ignore[no-untyped-def]
+            super().addFailure(test, err)
+            self._note(test, "failed")
+
+        def addError(self, test, err):  # type: ignore[no-untyped-def]
+            super().addError(test, err)
+            self._note(test, "error" if "_FailedTest" in type(test).__name__ else "failed")
+
+        def addSkip(self, test, reason):  # type: ignore[no-untyped-def]
+            super().addSkip(test, reason)
+            self._note(test, "skipped")
+
+        def addExpectedFailure(self, test, err):  # type: ignore[no-untyped-def]
+            super().addExpectedFailure(test, err)
+            self._note(test, "skipped")
+
+        def addUnexpectedSuccess(self, test):  # type: ignore[no-untyped-def]
+            super().addUnexpectedSuccess(test)
+            self._note(test, "failed")
+
+        def addSubTest(self, test, subtest, err):  # type: ignore[no-untyped-def]
+            super().addSubTest(test, subtest, err)
+            if err is not None:
+                self._note(test, "failed")
+
+    class Runner(unittest.TextTestRunner):
+        resultclass = Result  # type: ignore[assignment]
+
+    sys.path[0] = os.getcwd()  # as python -m does
+    try:
+        unittest.main(module=None, argv=["python -m unittest", *args], testRunner=Runner)
+    finally:
+        suite = ET.Element("testsuite")
+        tags = {name: tag for tag, name in _OUTCOMES}
+        for name, outcome in outcomes.items():
+            owner, _, title = name.rpartition(".") if "(" not in name else (name, "", "")
+            case = ET.SubElement(suite, "testcase", classname=owner, name=title)
+            if outcome in tags:
+                ET.SubElement(case, tags[outcome])
+        ET.ElementTree(suite).write(target)
+
+
+@dataclass(frozen=True)
+class Report:
+    """Where a run leaves its report: a path of the caller's, or one that the gate asks for."""
+
+    pattern: str
+    injected: Path  # without a suffix, because the runner decides on XML or JSON
+
+    def command(self, argv: list[str], tree: Path) -> tuple[list[str], dict[str, str]]:
+        return (argv, {}) if self.pattern else _reporting(argv, tree, self.injected)
+
+    def clear(self, root: Path) -> None:
+        # A report of an earlier run must never count as one of this run.
+        for path in self._paths(root):
+            path.unlink(missing_ok=True)
+
+    def inside(self, root: Path) -> list[Path]:
+        """The reports that lie in the project."""
+        return self._paths(root) if self.pattern else []
+
+    def tracked(self, root: Path) -> bool:
+        """Whether git holds one of these files. A gate must not delete it."""
+        names = [path.relative_to(root).as_posix() for path in self.inside(root)]
+        return bool(names) and bool(_git(root, "ls-files", "-z", "--", *names))
+
+    def read(self, root: Path) -> dict[str, str] | None:
+        merged: dict[str, str] | None = None
+        for path in self._paths(root):
+            try:
+                with path.open("rb") as file:
+                    data = file.read(MAX_REPORT_BYTES + 1)
+            except OSError:
+                return None
+            tests = (parse_json if path.suffix == ".json" else parse_junit)(data, root)
+            if tests is None:
+                return None
+            merged = merged or {}
+            for name, outcome in tests.items():
+                if _RANK[outcome] >= _RANK.get(merged.get(name, "passed"), 0):
+                    merged[name] = outcome
+        return merged
+
+    def _paths(self, root: Path) -> list[Path]:
+        if not self.pattern:
+            places = (self.injected.with_suffix(suffix) for suffix in (".xml", ".json"))
+            return [path for path in places if path.is_file()]
+        inside = root.resolve()
+        return [
+            path
+            for path in sorted(root.glob(self.pattern))
+            if path.is_file() and path.resolve().is_relative_to(inside)
+        ]
+
+
+def _quoted(path: Path) -> str:
+    text = path.as_posix()  # pytest splits PYTEST_ADDOPTS like a POSIX shell.
+    return f"'{text}'" if " " in text else text
+
+
+def check_pattern(pattern: str) -> str:
+    cleaned = pattern.strip()
+    parts = PurePosixPath(cleaned)
+    if cleaned and (parts.is_absolute() or ".." in parts.parts or "\\" in cleaned):
+        raise ValueError("test-report must be a relative path inside the workspace.")
+    if cleaned and parts.suffix != ".xml":  # Matching files are deleted before the run.
+        raise ValueError("test-report must end in .xml.")
+    return cleaned
+
+
+class Gate:
+    """One evaluation. ``command`` belongs to the run of the change, ``judge`` comes after it."""
+
+    def __init__(
+        self, workspace: Path, argv: list[str], *, environment: Mapping[str, str],
+        timeout_seconds: int, pattern: str, temp: Path, on_disk: bool = False, prove: bool = True,
+    ):
+        self._workspace = workspace
+        self._argv = argv
+        self._environment = environment
+        self._timeout = timeout_seconds
+        self._temp = temp
+        self._on_disk = on_disk  # judge the files on disk, not the last commit
+        self._prove = prove
+        self._report = Report(check_pattern(pattern), temp / "head")
+        self._runs = 1
+        self._ended_well = True
+        self._said = ""  # why the last run left no report, in its own words
+        self._started = time.monotonic()
+        self._first_seconds = 0.0
+        if self._report.tracked(workspace):
+            raise ValueError("test-report matches a file that git tracks. Write the report somewhere else.")
+        self._report.clear(workspace)
+
+    def command(self) -> tuple[list[str], dict[str, str]]:
+        """What to run on the change, and what to add to its environment."""
+        self._started = time.monotonic()
+        return self._report.command(self._argv, self._workspace)
+
+    def judge(self, exit_code: int, base_sha: str, *, waiver: str = "") -> GateResult:
+        self._first_seconds = time.monotonic() - self._started
+        head = self._report.read(self._workspace)
+        failing = tuple(sorted(name for name, outcome in (head or {}).items() if outcome in {"failed", "error"}))
+        if exit_code != 0:
+            return GateResult("FAIL", ("COMMAND_FAILED",), *_counts(head), failing=failing)
+        if head is None:
+            return GateResult("HOLD", ("NO_TEST_REPORT",), waiver=waiver)
+        executed, skipped = _counts(head)
+        if failing:
+            return GateResult("FAIL", ("REPORT_SHOWS_FAILURE",), executed, skipped, failing=failing)
+
+        codes = [] if executed else ["NO_TEST_EXECUTED"]
+        try:
+            replay = self._replay(head, base_sha)
+        except ReplayError as error:  # Unknown is not a pass.
+            codes.append("BASE_NOT_COMPARED")
+            return GateResult(
+                "REVIEW" if executed else "HOLD", tuple(codes), executed, skipped, self._runs,
+                replay_note=str(error), replay_said=error.said, waiver=waiver,
+            )
+        codes += ["BASE_TEST_GONE"] if replay.gone else []
+        codes += ["BASE_FAILURE_HIDDEN"] if replay.hidden else []
+        codes += ["BASE_TEST_SILENCED"] if replay.silenced else []
+        verdict = "HOLD" if codes else "PASS"
+        codes += ["BASE_EXPECTATION_CHANGED"] if replay.changed else []
+        codes += ["IN_FILE_TEST_CHANGED"] if replay.inside else []
+        if codes and verdict == "PASS":
+            verdict = "REVIEW"
+        if replay.unrun:
+            codes.append("BASE_TEST_NOT_RUN")
+        if replay.empty:
+            codes.append("BASE_HAS_NO_TESTS")
+        return GateResult(
+            verdict, tuple(codes), executed, skipped, self._runs,
+            gone=tuple(sorted(replay.gone)), changed=tuple(sorted(replay.changed)),
+            hidden_failures=tuple(sorted(replay.hidden)), silenced=tuple(sorted(replay.silenced)), unrun=len(replay.unrun),
+            flaky=len(replay.flaky), new_skipped=tuple(sorted(replay.new_skipped)), waiver=waiver,
+            edited=replay.edited, edits=(*replay.edits, *replay.inside),
+            proven=None if replay.proven is None else tuple(sorted(replay.proven)), proof_note=replay.proof_note,
+        )
+
+    def _replay(self, head: Mapping[str, str], base_sha: str) -> Replay:
+        """Run the tests of the base on the new code, and on the base only when one does not pass."""
+        base_tree, tree, old_tree = (self._temp / name for name in ("base", "pinned", "old"))
+        _export(self._workspace, base_sha, base_tree)
+        if self._on_disk:
+            _copy_disk(self._workspace, tree)
+        else:
+            _export(self._workspace, "HEAD", tree)
+        judges = Judges(
+            _named_files(self._argv) | _test_files(base_tree, tree, self._argv, head), _called_tests(base_tree, tree)
+        )
+        judges = replace(judges, named=judges.named | _data_files(base_tree, tree, judges))
+        doctests = any(_DOCTEST.match(name.partition("::")[2]) for name in head)
+        inside = _inside_edits(base_tree, tree, judges, doctests)
+        touched = _changed_judges(base_tree, tree, judges)
+        before, after = (_Tests(root, touched) for root in (base_tree, tree))
+        if touched and self._prove:
+            shutil.copytree(base_tree, old_tree, symlinks=True)
+            own = judges.named | _test_files(tree, base_tree, self._argv, head)
+            _pin_judges(tree, old_tree, replace(judges, named=own))
+        _pin_judges(base_tree, tree, judges)
+        loose = _untracked(self._workspace)
+        for copy in (base_tree, tree, old_tree):
+            if copy.is_dir():
+                _carry(self._workspace, copy, *loose)
+        # With the same test files, the run of the change was already the run of the base's tests.
+        pinned = self._run(tree, "pinned") if touched or self._loose(judges) else dict(head)
+        if pinned is None:
+            raise ReplayError("the tests of the base left no report on the new code", self._said)
+        broken = {name for name, outcome in pinned.items() if outcome in {"failed", "error"}}
+        source = _Tests(base_tree, (path for path in map(PurePosixPath, _names(base_tree)) if path in judges))
+        source.owners = self._reported(head, pinned)
+        quiet = {
+            name for name, outcome in pinned.items()
+            if outcome == "skipped" and not _ALWAYS_SKIPPED.search("\n".join(source.find(name)[2]))
+        }
+        base: dict[str, str] = {}
+        if broken or quiet or not pinned:
+            found = self._run(base_tree, "base", only=set() if broken else quiet)
+            if found is None or (broken and not found):
+                raise ReplayError("the base has no test run to compare with", self._said)
+            base = found
+        held = {name for name, outcome in base.items() if outcome == "passed"}
+        # A test that cannot even start on a copy of the base says nothing about the change.
+        failing = {name for name, outcome in base.items() if outcome == "failed"}
+        if broken and not held and not failing:
+            raise ReplayError("no test of the base runs in a clean copy")
+        good = {name for name, outcome in pinned.items() if outcome == "passed"}
+        lost, flaky = held - good, set()
+        if lost:  # A second look before anything is held against the author.
+            again = self._run(tree, "again") or {}
+            flaky = {name for name in lost if again.get(name) == "passed"}
+            # A name that holds the time or a random number is a new name in every run.
+            moving = {_stem(name) for name in pinned.keys() ^ again.keys()}
+            flaky |= {name for name in lost if name not in pinned and _stem(name) in moving}
+            lost -= flaky
+        still = failing - good
+        now = {name for name, outcome in head.items() if outcome == "passed"}
+        new = now - pinned.keys() - base.keys()
+        # A whole file that skips is one entry, with the name of the file as its title.
+        mute = {name[2:] for name in quiet if name.startswith("::")}
+        silenced = {
+            name for name in lost - now
+            if pinned.get(name) == "skipped" or mute.intersection(_owners(name.partition("::")[0]))
+        }
+        gone, hidden, changed = lost - now - silenced, still - now, (lost | still) & now
+        before.owners = after.owners = self._reported(head, pinned, base)
+        before.twin, after.twin = after, before
+        moved = _renamed(gone | hidden, new, before, after) if new else {}
+        gone, hidden, changed = gone - moved.keys(), hidden - moved.keys(), changed | moved.keys()
+        renamed = {_stem(name) for name in head.keys() - pinned.keys()}
+        known = {_stem(name) for name in pinned.keys() | base.keys()}
+        edited = new | {name for name in now - new if before.differs(name, after)}
+        proven, proof_note = self._proven(edited, old_tree) if edited and self._prove else (None if edited else set(), "")
+        return Replay(
+            gone=gone, hidden=hidden, silenced=silenced, changed=changed, flaky=flaky,
+            unrun={
+                name for name in good
+                if head.get(name, "skipped") == "skipped" and (name in head or _stem(name) not in renamed)
+            },
+            new_skipped={
+                name for name, outcome in head.items() if outcome == "skipped" and _stem(name) not in known
+            },
+            empty=not pinned and not base,
+            inside=inside,
+            edited=len(edited),
+            proven=proven,
+            proof_note=proof_note,
+            edits=_edits(gone | hidden | silenced | changed, moved, head, pinned, before, after),
+        )
+
+    def _reported(self, *runs: Iterable[str]) -> set[str]:
+        """Whose tests the runs reported. Empty when the project wrote the report, because then nobody knows its names."""
+        return set() if self._report.pattern else {_file(name.partition("::")[0]) for run in runs for name in run}
+
+    def _loose(self, judges: Judges) -> bool:
+        """Whether the run of the change saw a test file, or code, that the change does not hold."""
+        def listed(*args: str) -> list[PurePosixPath]:
+            return [PurePosixPath(name) for name in os.fsdecode(_git(self._workspace, *args)).split("\0") if name]
+
+        loose = listed("ls-files", "-o", "-i", "--exclude-standard", "-z")
+        if not self._on_disk:
+            edited = listed("diff", "--name-only", "-z", "HEAD")
+            if any(_CODE.search(path.name) or path in judges for path in edited):
+                return True
+            loose += listed("ls-files", "-o", "--exclude-standard", "-z")
+        reports = {PurePosixPath(path.relative_to(self._workspace).as_posix()) for path in self._report.inside(self._workspace)}
+        return any(path in judges and not _NOT_CARRIED.intersection(path.parts) for path in loose if path not in reports)
+
+    def _proven(self, edited: set[str], tree: Path) -> tuple[set[str] | None, str]:
+        """Those of the new or edited tests that fail on the old code. ``None`` and a reason when nobody knows."""
+        if not tree.is_dir():
+            return None, "their files could not be told apart"
+        limit = min(self._timeout, max(MIN_PROOF_SECONDS, int(3 * self._first_seconds)))
+        try:
+            old = self._run(tree, "old", limit=limit, bounded=True)
+        except ReplayError:
+            return None, "the old code did not finish them"
+        if old is None:
+            return None, "the old code left no report"
+        ran = {name for name, outcome in old.items() if outcome != "error"}
+        owners = {name.partition("::")[0] for name in ran}
+        return {
+            name for name in edited
+            if old.get(name) in {"failed", "error"}
+            # A file that does not load without the change leaves no entry for its tests.
+            or (name not in old and not self._ended_well and name.partition("::")[0] not in owners)
+        }, ""
+
+    def _run(
+        self, tree: Path, label: str, *, limit: int = 0, bounded: bool = False, only: Iterable[str] = ()
+    ) -> dict[str, str] | None:
+        report = Report(self._report.pattern, self._temp / label)
+        report.clear(tree)
+        argv, settings = report.command(self._argv, tree)
+        environment = {**self._environment, **settings}
+        if "PYTEST_ADDOPTS" in settings:
+            # One file that does not import must not hide what the others say.
+            environment["PYTEST_ADDOPTS"] += " --continue-on-collection-errors"
+            names = sorted({_stem(name.partition("::")[2]) for name in only})
+            if 0 < len(names) <= MAX_NAMED_TESTS and all(name.isidentifier() for name in names):
+                environment["PYTEST_ADDOPTS"] += f" -k '{' or '.join(names)}'"
+        paths = [str(tree / "src"), str(tree), environment.get("PYTHONPATH", "")]
+        environment["PYTHONPATH"] = os.pathsep.join(path for path in paths if path)
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        modules = self._workspace / "node_modules"
+        if modules.is_dir() and not (tree / "node_modules").exists():
+            try:
+                (tree / "node_modules").symlink_to(modules, target_is_directory=True)
+            except OSError as error:
+                raise ReplayError("node_modules could not be linked") from error
+        # Git ignores a program such as .venv/bin/pytest, so a copy does not hold it. A new script of the change is
+        # not ignored. It must not start the tests of the base.
+        if len(PurePosixPath(argv[0]).parts) > 1 and not (tree / argv[0]).exists():
+            if _git(self._workspace, "ls-files", "-o", "-i", "--exclude-standard", "-z", "--", argv[0]):
+                argv = [str(self._workspace / argv[0]), *argv[1:]]
+        self._runs += 1
+        end: list[bytes] = []
+        code = _call(argv, tree, environment, limit or self._timeout, bounded=bounded, end=None if bounded else end)
+        self._ended_well = code == 0
+        found = report.read(tree)
+        self._said = _last_error(b"".join(end).decode("utf-8", "replace")) if found is None else ""
+        return found
+
+
+@dataclass(frozen=True)
+class Replay:
+    """The runs next to each other, as sets of names."""
+
+    gone: set[str]
+    hidden: set[str]
+    silenced: set[str]
+    changed: set[str]
+    unrun: set[str]
+    flaky: set[str]
+    new_skipped: set[str]
+    empty: bool
+    edited: int
+    proven: set[str] | None
+    proof_note: str
+    edits: tuple[Edit, ...]
+    inside: tuple[Edit, ...]
+
+
+def _owners(owner: str) -> set[str]:
+    """A dotted name with every shorter one: a class, its module and the folders."""
+    parts = owner.split(".")
+    return {".".join(parts[:end]) for end in range(1, len(parts) + 1)}
+
+
+def _stem(name: str) -> str:
+    """The name of a test without its parameters."""
+    return name.partition("[")[0]
+
+
+# A call such as it('adds', ...), test.skip("adds", ...) or test.each([...])('adds %i', ...).
+_SCRIPT_TEST = re.compile(r"([\w$.]+|[)`])\s*\(\s*([\"'`])((?:\\.|(?!\2).)+)\2\s*,")
+_SCRIPT_CALL = re.compile(r"(?:(?:.*\.)?(?:it|test|specify|step|fit|xit|xtest)(?:\.\w+)*|[)`])\Z")
+_SCRIPT_BLOCK = re.compile(r"(?:.*\.)?(?:describe|suite|context)(?:\.\w+)*\Z")
+_LITERAL = re.compile(r"([\"'`])((?:\\.|(?!\1).)+)\1")
+_PLACEHOLDER = re.compile(r"%[a-zA-Z#$%]|\$\{[^}]*\}|\$[\w.]+")
+_WORD = re.compile(r"\w+")
+_TEST_NAME = re.compile(r"[tT]est|Benchmark|Example|Fuzz")
+# What a reader has to know to find the literals between backticks: comments, other literals and braces.
+_IN_CODE = re.compile(
+    r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|[`{}]"
+    r"|(?:(?<=[(,=:\[!&|?{};+>])|(?<=return))[ \t]*/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/", re.DOTALL,
+)
+_IN_LITERAL = re.compile(r"\\.|`|\$\{", re.DOTALL)
+_IN_RAW = re.compile("`")
+_SNAPSHOT = re.compile(
+    r"^exports\[`((?:\\.|[^`\\])+) \d+`\] = .*?`;$|^# name: ([^\n]+)\n.*?^# ---$", re.MULTILINE | re.DOTALL
+)
+
+
+@dataclass
+class _Index:
+    """What can be a test in one file, by its name."""
+
+    spans: dict[str, list[tuple[tuple[str, ...], int, int]]] = field(default_factory=dict)
+    called: dict[tuple[str, str], list[tuple[tuple[str, ...], int, int]]] = field(default_factory=dict)  # and by its blocks
+    shapes: list[tuple[re.Pattern[str], tuple[tuple[str, ...], int, int]]] = field(default_factory=list)  # names with a gap
+    sizes: list[int] = field(default_factory=list)  # how long the names in *spans* are
+    blocks: set[str] = field(default_factory=set)  # every block that holds a test
+    leads: set[str] = field(default_factory=set)  # the blocks around each test as a runner may write them
+    areas: dict[tuple[int, int], tuple[str, ...]] = field(default_factory=dict)  # each block by its first and last line
+    tests: list[tuple[int, int]] = field(default_factory=list)  # and of each test
+    quoted: set[int] = field(default_factory=set)  # the lines that start inside a literal
+
+
+class _Tests:
+    """The source of the tests in the files that a change touches. It shows a person where to look."""
+
+    def __init__(self, root: Path, touched: Iterable[PurePosixPath]):
+        # Whose tests the runs reported, when the gate set up the report and so knows its names. Empty means unknown.
+        self.owners: set[str] = set()
+        self.twin = self  # the same files of the other tree
+        self._root = root
+        self._packages: dict[str, str] | None = None
+        self._blocks: dict[str, tuple[set[str], set[str], set[str]]] = {}
+        self._named: dict[str, bool] = {}
+        self._modules: set[str] = set()
+        self.all = {path.as_posix(): _text(root / path) for path in sorted(touched)}
+        self._files = {
+            path: text for path, text in self.all.items() if _CODE.search(path) or path.endswith((".ambr", ".snap"))
+        }
+        self._stems = {path: PurePosixPath(path).stem for path in self._files}
+        self._lines: dict[str, list[str]] = {}
+        self._indexes: dict[str, _Index] = {}
+        self._literals: dict[str, tuple[dict[str, list[int]], list[int]]] = {}
+        self._titles: dict[str, list[tuple[str, ...]]] = {}
+        self._near: dict[str, list[str]] = {}
+        self._stored: list[tuple[str, int, str, int, str]] | None = None
+        self._found: dict[str, tuple[str, int, list[str]]] = {}
+
+    def lines(self, path: str) -> list[str]:
+        if path not in self._lines:
+            self._lines[path] = _lines(self.all[path])
+        return self._lines[path]
+
+    def find(self, test: str) -> tuple[str, int, list[str]]:
+        """File, first line and lines of a test. All empty when no touched file holds it."""
+        if test not in self._found:
+            self._found[test] = self._search(test)
+        return self._found[test]
+
+    def snapshot(self, test: str) -> tuple[str, int, list[str]]:
+        """The stored output of a test, in the same form."""
+        if self._stored is None:  # Sorted by the end of each name, because a runner can put more in front of it.
+            found = [
+                (path, text.count("\n", 0, match.start()) + 1, match)
+                for path, text in self._files.items() if path.endswith((".ambr", ".snap")) for match in _SNAPSHOT.finditer(text)
+            ]
+            self._stored = sorted(
+                (_plain(match[1] or match[2])[::-1], order, path, line, match[0]) for order, (path, line, match) in enumerate(found)
+            )
+        title = _plain(test.partition("::")[2])[::-1]
+        hits = []
+        for entry in self._stored[bisect_left(self._stored, (title,)):] if title else ():
+            if not entry[0].startswith(title):
+                break
+            if not self._stored_for_another(test, entry[2], entry[0][len(title):][::-1]):
+                hits.append((len(entry[0]), *entry[1:]))
+        if not hits:
+            return "", 0, []
+        _, _, path, line, text = min(hits)
+        return path, line, text.split("\n")
+
+    def differs(self, test: str, other: _Tests) -> bool:
+        one, two = self.find(test)[2], other.find(test)[2]
+        return bool(one and two and one != two) or self.snapshot(test)[2] != other.snapshot(test)[2]
+
+    def blocks(self, path: str, line: int) -> list[tuple[int, int]]:
+        """First and last line of each block around a line, the nearest first."""
+        return sorted((area for area in self._index(path).areas if area[0] <= line <= area[1]), reverse=True)
+
+    def around(self, path: str, line: int) -> list[list[tuple[int, str]]]:
+        """The numbered lines that can matter to the test in a *line* and belong to no test, for each block around it and for the file."""
+        index, blocks = self._index(path), self.blocks(path, line)
+        starts = sorted(first for first, _ in index.tests)
+        others = [
+            (first, last) for first, last in index.areas
+            if line and (first, last) not in blocks and bisect_left(starts, first) < bisect_left(starts, last + 1)
+        ]
+        level = [len(blocks)] * (len(self.lines(path)) + 1)
+        for at, (first, last) in [*reversed([*enumerate(blocks)]), *((-1, span) for span in [*index.tests, *others])]:
+            level[first:last + 1] = [at] * (last + 1 - first)
+        found: list[list[tuple[int, str]]] = [[] for _ in range(len(blocks) + 1)]
+        for number, text in enumerate(self.lines(path), 1):
+            if level[number] >= 0 and text.strip():
+                found[level[number]].append((number, text))
+        return found
+
+    def _search(self, test: str) -> tuple[str, int, list[str]]:
+        found = self._defined(test)
+        # The title can stand in a table of cases. A test that the other tree defines in full is no such case.
+        if not found[0] and _SCRIPT.search(test.partition("::")[0]) and not (self.owners and self.twin._defined(test)[0]):
+            found = self._listed(test)
+        return found
+
+    def _nearest(self, owner: str) -> list[str]:
+        """The files, first the one that the name tells. pytest and Vitest do, other runners leave it to the title."""
+        if owner not in self._near:
+            stems = {*re.split(r"[./\\]", owner), PurePosixPath(owner).stem}
+            files = sorted(self._files, key=lambda path: path != owner.lstrip("/") and self._stems[path] not in stems)
+            if self.owners and not self._names_file(owner) and _outer(owner) in self._known("")[0]:
+                files = [path for path in files if not _SCRIPT.search(path) or _outer(owner) in self._index(path).leads]
+            self._near[owner] = files
+        return self._near[owner]
+
+    def _names_file(self, owner: str) -> bool:
+        if owner not in self._named:
+            self._named[owner] = any(os.path.isfile(texts._root / _file(owner)) for texts in (self, self.twin))
+        return self._named[owner]
+
+    def _defined(self, test: str) -> tuple[str, int, list[str]]:
+        owner, _, title = test.partition("::")
+        parts = re.split(r"[./\\]", owner)
+        for path in self._nearest(owner):
+            script = bool(_SCRIPT.search(path))
+            if script and self._foreign(owner, path):
+                continue
+            # Two describe blocks can hold tests of one name. The blocks around a test are a part of its full name.
+            hits = [
+                (-len(places) if all(place in (test if script else parts) for place in places) else 1, first, last)
+                for places, first, last in (self._named_hits(owner, path, title) if script and self.owners else self._hits(path, title))
+                if script or not self._foreign(owner, path, places)
+            ]
+            if hits:
+                _, first, last = min(hits)
+                return path, first, self.lines(path)[first - 1:last]
+        return "", 0, []
+
+    def _listed(self, test: str) -> tuple[str, int, list[str]]:
+        owner, _, title = test.partition("::")
+        for path in self._nearest(owner):
+            if self._foreign(owner, path):
+                continue
+            if path not in self._literals:
+                found: dict[str, list[int]] = {}
+                for number, line in enumerate(self.lines(path), 1):
+                    for match in _LITERAL.finditer(line):
+                        if len(match[2]) > 5:
+                            found.setdefault(match[2], []).append(number)
+                self._literals[path] = found, sorted(set(map(len, found)))
+            literals, sizes = self._literals[path]
+            if self.owners:  # The same case can stand in the tables of two blocks.
+                numbers = [
+                    number for tail in _tails(title, sizes, " > ") for number in literals.get(tail, ())
+                    if self._fits(self._asked(owner, title[:-len(tail)]), owner, path, self._block(path, number), rows=True)
+                ]
+            else:
+                numbers = [literals[tail][0] for tail in _tails(title, sizes) if tail in literals]
+            if numbers:
+                first, last = _row(self.lines(path), min(numbers), self._index(path).quoted)
+                return path, first, self.lines(path)[first - 1:last]
+        return "", 0, []
+
+    def _block(self, path: str, line: int) -> tuple[str, ...]:
+        """The titles of the blocks around a line."""
+        if path not in self._titles:
+            titles: list[tuple[str, ...]] = [()] * (len(self.lines(path)) + 1)
+            for (first, last), places in sorted(self._index(path).areas.items(), key=lambda area: (area[0][0], -area[0][1])):
+                titles[first:last + 1] = [places] * (last + 1 - first)
+            self._titles[path] = titles
+        return self._titles[path][line]
+
+    def _foreign(self, owner: str, path: str, places: tuple[str, ...] = ()) -> bool:
+        """Whether a file, class or package has tests of its own in the report, and they are not those of the *owner*."""
+        if not self.owners:
+            return False
+        if _SCRIPT.search(path):
+            return path in self.owners and path != _file(owner)
+        if path.endswith(".go"):
+            return self._package(owner) not in {"", PurePosixPath(path).parent.as_posix()}
+        names = _dotted(path, places)
+        return owner not in names and not names.isdisjoint(self.owners)
+
+    def _named_hits(self, owner: str, path: str, title: str) -> Iterator[tuple[tuple[str, ...], int, int]]:
+        """What in a script a name can mean when the gate set up the report. Then " > " stands between blocks and tests."""
+        index = self._index(path)
+        leads = self._known(path if self._names_file(owner) else "")[0]
+        for tail in _tails(title, index.sizes, " > "):
+            asked = self._asked(owner, title[:-len(tail)])
+            if asked in leads:
+                yield from index.called.get((asked, tail), ())
+            else:
+                yield from (span for span in index.spans.get(tail, ()) if self._fits(asked, owner, path, span[0]))
+        for at in (0, *(match.end() for match in re.finditer(" > ", title))) if index.shapes else ():
+            fitting = (span for shape, span in index.shapes if shape.match(title[at:]))
+            yield from (span for span in fitting if self._fits(self._asked(owner, title[:at]), owner, path, span[0]))
+
+    def _asked(self, owner: str, lead: str) -> str:
+        """The blocks that a name tells. The *lead* is what the title has in front of the test."""
+        return lead.removesuffix(" > ").removeprefix(" > ") if self._names_file(owner) else _outer(owner)
+
+    def _fits(self, asked: str, owner: str, path: str, places: tuple[str, ...], rows: bool = False) -> bool:
+        """Whether a test or, with *rows*, a line in these *places* is in the blocks that its name asks for."""
+        leads, blocks, areas = self._known(path if self._names_file(owner) else "")
+        if asked in leads or (rows and asked in areas):
+            return asked in _joined(places)
+        # Blocks with a computed title are not known. Then all that these places tell has to stand in the name.
+        return blocks.isdisjoint(set(asked.split(" > ")).difference(places)) and all(place in asked for place in places)
+
+    def _known(self, path: str) -> tuple[set[str], set[str], set[str]]:
+        """What a file, or all files of both trees, tell: the blocks around the tests, joined and alone, and every block, joined."""
+        if path not in self._blocks:
+            found = [texts._index(name) for texts in (self, self.twin) for name in ([path] if path else texts._files)]
+            areas = {lead for index in found for places in index.areas.values() for lead in _joined(places)}
+            self._blocks[path] = set().union(*(index.leads for index in found)), set().union(*(index.blocks for index in found)), areas
+        return self._blocks[path]
+
+    def _stored_for_another(self, test: str, path: str, lead: str) -> bool:
+        """Whether stored output in a file is for another test. The *lead* is what its name has in front of the title."""
+        if not self.owners:
+            return False
+        name, owner = PurePosixPath(path), test.partition("::")[0]
+        file = ((name.parent.parent if name.parent.name == "__snapshots__" else name.parent) / name.stem).as_posix()
+        if name.suffix == ".snap":  # Jest and Vitest write the whole name.
+            return bool(lead) or (file in self.owners and file != _file(owner))
+        names = _dotted(f"{file}.py")
+        if names.isdisjoint(_owners(owner)):
+            self._modules = self._modules or {part for other in self.owners for part in _owners(other)}
+            return not names.isdisjoint(self._modules)
+        return bool(lead) and not f".{owner}".endswith("." + lead.rstrip("."))
+
+    def _package(self, owner: str) -> str:
+        """The folder of a Go package. Empty when no go.mod tells."""
+        if self._packages is None:
+            places = [PurePosixPath(name) for name in _names(self._root) if name.rpartition("/")[2] == "go.mod"]
+            found = ((place, re.search(r"^module\s+(\S+)", _text(self._root / place), re.MULTILINE)) for place in places)
+            self._packages = {match[1].strip('"'): place.parent.as_posix() for place, match in found if match}
+        module = max((module for module in self._packages if f"{owner}/".startswith(f"{module}/")), key=len, default="")
+        return (PurePosixPath(self._packages[module]) / owner[len(module) + 1:]).as_posix() if module else ""
+
+    def _index(self, path: str) -> _Index:
+        if path not in self._indexes:
+            text, suffix = self._files.get(path, ""), PurePosixPath(path).suffix
+            index = self._indexes[path] = _Index(quoted=_in_literal(text, suffix))
+            for places, name, first, last in _spans(text, suffix, index.quoted):
+                if name is None:
+                    index.areas[first, last] = places
+                    continue
+                index.blocks.update(places)
+                joined = _joined(places)
+                index.leads |= joined
+                if not isinstance(name, str) or _SCRIPT.search(suffix) or _TEST_NAME.match(name):
+                    index.tests.append((first, last))
+                if isinstance(name, str):
+                    index.spans.setdefault(name, []).append((places, first, last))
+                    for lead in joined:
+                        index.called.setdefault((lead, name), []).append((places, first, last))
+                else:
+                    index.shapes.append((name, (places, first, last)))
+            index.sizes = sorted(set(map(len, index.spans)))
+        return self._indexes[path]
+
+    def _hits(self, path: str, title: str) -> Iterator[tuple[tuple[str, ...], int, int]]:
+        """What in a file can be the test with this title."""
+        suffix, index = PurePosixPath(path).suffix, self._index(path)
+        if _SCRIPT.search(suffix):  # The title ends in the name of the test. Blocks stand before it.
+            for tail in _tails(title, index.sizes):
+                if tail in index.spans and (len(tail) == len(title) or title[-len(tail) - 1].isspace()):
+                    yield from index.spans[tail]
+            yield from (span for shape, span in index.shapes if shape.search(title))
+        else:
+            whole = re.match(r"\w*", title)
+            yield from index.spans.get(_stem(title) if suffix == ".py" else whole[0] if whole else "", ())
+
+
+def _tails(title: str, sizes: Iterable[int], joint: str = "") -> Iterator[str]:
+    """The ends of a title with one of the *sizes*. With a *joint* only those that come after one."""
+    return (title[-size:] for size in sizes if 0 < size <= len(title) and (size == len(title) or title[:-size].endswith(joint)))
+
+
+def _joined(places: tuple[str, ...]) -> set[str]:
+    """Blocks as the runners write them: Vitest, Mocha, Node.js 24 and, from the inside out, Bun."""
+    return {" > ".join(places), " ".join(places), ".".join(places), " > ".join(reversed(places))}
+
+
+@lru_cache(maxsize=None)
+def _file(owner: str) -> str:
+    return PurePosixPath(owner.lstrip("/")).as_posix()
+
+
+def _outer(owner: str) -> str:
+    """The blocks that a runner names in place of a file. node:test calls the rest "test"."""
+    return "" if owner == "test" else owner
+
+
+def _dotted(path: str, places: Iterable[str] = ()) -> set[str]:
+    """The names that pytest and unittest can give to a class or module, depending on the folder they start in."""
+    parts = [*PurePosixPath(path).with_suffix("").parts, *places]
+    return {".".join(parts[at:]) for at in range(len(parts))}
+
+
+def _plain(name: str) -> str:
+    """A name in which every runner's way to join the parts looks the same."""
+    return " ".join(re.split(r"[\s>]+", name)).strip()
+
+
+def _spans(
+    text: str, suffix: str, quoted: Container[int] = (),
+) -> Iterator[tuple[tuple[str, ...], str | re.Pattern[str] | None, int, int]]:
+    """What can be a test in a file: the class or blocks around it, its name, its first and last line. A block has no name, its title comes last."""
+    lines = _lines(text)
+    if suffix == ".py":
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                waiting: list[tuple[tuple[str, ...], ast.stmt]] = [((), node) for node in ast.parse(text).body]
+        except (MemoryError, RecursionError, SyntaxError, ValueError):
+            return
+        while waiting:
+            places, node = waiting.pop()
+            if isinstance(node, (ast.AsyncFunctionDef, ast.ClassDef, ast.FunctionDef)):
+                first = min([node.lineno, *(mark.lineno for mark in node.decorator_list)])
+                if isinstance(node, ast.ClassDef):
+                    places = (*places, node.name)
+                    waiting += [(places, inner) for inner in node.body]
+                yield places, None if isinstance(node, ast.ClassDef) else node.name, first, node.end_lineno or first
+    elif _SCRIPT.search(suffix):
+        blocks: list[tuple[str, int]] = []  # the describe blocks that are open, each with its last line
+        for match in _SCRIPT_TEST.finditer(text):
+            literal = re.sub(r"\\(.)", r"\1", match[3])
+            first = text.count("\n", 0, match.start()) + 1
+            blocks = [(title, last) for title, last in blocks if last >= first]
+            called = match[1]
+            if called in ")`":  # The title comes after a table of cases, which belongs to the test.
+                first = _table(lines, first, quoted)
+                each = re.search(r"([\w$.]+)\.(?:each|for)\b", lines[first - 1])
+                called = each[1] if each else called
+            block, last = _SCRIPT_BLOCK.match(called), _last_line(lines, first, quoted)
+            places, own = tuple(title for title, _ in blocks), max(_PLACEHOLDER.split(literal), key=len)
+            if block:
+                yield (*places, own), None, first, last
+            elif _SCRIPT_CALL.match(called):
+                known = [re.escape(part) for part in _PLACEHOLDER.split(literal)]
+                yield places, re.compile(rf"(?:\A|\s){'.*'.join(known)}\Z", re.DOTALL) if len(known) > 1 else literal, first, last
+            if block or (last > first and _SCRIPT_CALL.match(called)):  # A test can hold others, as t.test() and t.step() do.
+                blocks.append((own, last))
+    else:
+        for number, line in enumerate(lines, 1):
+            named = re.match(r"\s*(?:[\w<>\[\]@,]+\s+)+(\w+)\s*\(", line)
+            if named and number not in quoted:
+                yield (), named[1], number, _last_line(lines, number, quoted)
+
+
+def _depth(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def _lines(text: str) -> list[str]:
+    """The lines as an editor numbers them. splitlines also breaks at a form feed."""
+    return text.removesuffix("\n").split("\n") if text else []
+
+
+def _in_literal(text: str, suffix: str) -> set[int]:
+    """The numbers of the lines that start inside a literal between backticks. Their text can stand at any depth."""
+    found: set[int] = set()
+    if "`" not in text or not (suffix == ".go" or _SCRIPT.search(suffix)):
+        return found
+    breaks = [match.start() for match in re.finditer("\n", text)]
+    inside = _IN_RAW if suffix == ".go" else _IN_LITERAL
+    opened, braces, at = -1, [0], 0  # where the open literal starts, and the braces that are open in each ${...} around
+    while token := (_IN_CODE if opened < 0 else inside).search(text, at):
+        at, word = token.end(), token[0]
+        if opened >= 0:
+            if word in {"`", "${"}:  # The literal ends, or it holds code.
+                found.update(range(bisect_left(breaks, opened) + 2, bisect_left(breaks, at) + 2))
+                opened = -1
+                braces += [0] if word == "${" else []
+        elif word == "`" or (word == "}" and not braces[-1] and len(braces) > 1):
+            opened = at
+            braces = braces if word == "`" else braces[:-1]
+        elif word in {"{", "}"}:
+            braces[-1] += 1 if word == "{" else -1
+    return found
+
+
+def _table(lines: list[str], number: int, quoted: Container[int]) -> int:
+    """The line where the table opens whose end, and the title of the test, stand in line *number*."""
+    depth = _depth(lines[number - 1])
+    if not re.search(r"\.(?:each|for)\b", lines[number - 1]):
+        for at in range(number - 1, 0, -1):
+            if at not in quoted and lines[at - 1].strip() and (number in quoted or _depth(lines[at - 1]) <= depth):
+                return at if re.search(r"\.(?:each|for)\b", lines[at - 1]) else number
+    return number
+
+
+def _row(lines: list[str], number: int, quoted: Container[int]) -> tuple[int, int]:
+    """First and last line of the case in a table that holds line *number*."""
+    line = lines[number - 1]
+    if ":" not in line or ("{" in line and "}" in line) or line.lstrip()[0] in "\"'`":  # All of it is in this line.
+        return number, _last_line(lines, number, quoted)
+    above = (at for at in range(number - 1, 0, -1) if lines[at - 1].strip() and _depth(lines[at - 1]) < _depth(line))
+    first = next(above, number)
+    start = first if lines[first - 1].strip() == "{" else number
+    return start, _last_line(lines, start, quoted)
+
+
+def _last_line(lines: list[str], first: int, quoted: Container[int] = ()) -> int:
+    """The end of the block that starts in line *first*, told by its indentation."""
+    last = first
+    for number, line in enumerate(lines[first:], first + 1):
+        if number in quoted:
+            last = number
+        elif line.strip():
+            below = _depth(line) - _depth(lines[first - 1])
+            if below < 0 or (below == 0 and line.strip()[0] not in ")]}"):
+                break
+            last = number
+    return last
+
+
+def _inside_tests(text: str, suffix: str, doctests: bool) -> tuple[int, list[str]]:
+    """First line and lines of the tests inside a code file. For Python these are its examples."""
+    if suffix == ".py":
+        try:
+            examples = doctest.DocTestParser().get_examples(text) if doctests else []
+        except ValueError:
+            examples = []
+        lines = [line for one in examples for line in f">>> {one.source}{one.want}".splitlines()]
+        return (examples[0].lineno + 1 if examples else 0), lines
+    match = _INSIDE.search(text)
+    if not match:
+        return 0, []
+    lines, first = _lines(text), text.count("\n", 0, match.start()) + 1
+    opening = next((at for at in range(first, len(lines) + 1) if "{" in lines[at - 1]), first)
+    return first, lines[first - 1:_last_line(lines, opening, _in_literal(text, suffix))]
+
+
+def _inside_edits(base: Path, tree: Path, judges: Judges, doctests: bool) -> tuple[Edit, ...]:
+    """Old tests in code files that this change edits or drops. No run can put them back alone, so a person reads them."""
+    edits = []
+    for name in map(PurePosixPath, _names(base)):
+        if name.suffix not in {".py", ".rs"} and not _SCRIPT.search(name.suffix):
+            continue
+        if name in judges or _same(base / name, tree / name):
+            continue
+        (_, old), (first, new) = (_inside_tests(_text(root / name), name.suffix, doctests) for root in (base, tree))
+        lines, offset = _difference(old, new)
+        if any(line.startswith("-") and line[1:].strip() for line in lines):
+            where = first + offset if first and name.suffix != ".py" else first
+            edits.append(Edit(f"tests inside {name}", "rewritten" if new else "removed", name.as_posix(), where, tuple(lines)))
+    return tuple(edits)
+
+
+def _renamed(lost: set[str], new: set[str], before: _Tests, after: _Tests) -> dict[str, str]:
+    """Tests of the base that live on under another name, each with that name."""
+    bodies: dict[str, list[str]] = {}
+    for name in sorted(new)[:MAX_COMPARED_TESTS]:
+        bodies.setdefault("\n".join(after.find(name)[2]), []).append(name)
+    bodies.pop("", None)
+    words = {body: _WORD.findall(body)[:500] for body in bodies}
+    counts = {body: Counter(found) for body, found in words.items()}
+    found: dict[str, str] = {}
+    for name in sorted(lost)[:MAX_COMPARED_TESTS]:
+        old = "\n".join(before.find(name)[2])
+        near = [body for body, others in bodies.items() if any(_place(name) == _place(other) for other in others)]
+        body = next(filter(None, (_alike(name, old, pool, bodies, words, counts) for pool in (near, bodies))), "")
+        free = [other for other in bodies.get(body, ()) if other not in found.values()]
+        # Cases of one table share a body, so the name decides. One that is no longer in the table was removed.
+        case = _case(name, old)
+        likeness = {other: _ratio(case, _case(other, body)) if case else _ratio(name, other) for other in free}
+        if likeness and (not case or max(likeness.values()) >= 0.7):
+            found[name] = max(free, key=lambda other: likeness[other])
+    return found
+
+
+def _alike(
+    name: str, old: str, pool: Iterable[str],
+    bodies: Mapping[str, list[str]], words: Mapping[str, list[str]], counts: Mapping[str, Counter[str]],
+) -> str:
+    """The body in *pool* that is much like the *old* one. Empty when none is, or when more than one is, as in generated tests."""
+    own = _WORD.findall(old)[:500]
+    count, title = Counter(own), _title(name)
+    if not own:
+        return ""
+    shared = sorted(((2 * (count & counts[body]).total() / (len(own) + len(words[body])), body) for body in pool), reverse=True)
+    close = sorted(((_ratio(own, words[body]), body) for share, body in shared[:4] if share >= 0.5), reverse=True)
+    if not close:
+        return ""
+    (best, body), second = close[0], close[1][0] if len(close) > 1 else 0.0
+    # A name that grew or shrank, such as test_host and test_host_invalid, tells a part of it already.
+    akin = any(title in _title(other) or _title(other) in title for other in bodies[body])
+    least, lead = (0.5, 0.05) if akin else (0.7, 0.1)
+    return body if best >= least and best - second >= lead else ""
+
+
+def _ratio(one: Sequence[str], other: Sequence[str]) -> float:
+    return difflib.SequenceMatcher(None, one, other, autojunk=False).ratio()
+
+
+def _title(name: str) -> str:
+    """The last part of a name, without parameters."""
+    return _stem(name.partition("::")[2].rpartition(" > ")[2])
+
+
+def _case(name: str, body: str) -> str:
+    """What tells a case of a table from the other cases. Empty for a test whose source holds its whole title."""
+    title = name.partition("::")[2].rpartition(" > ")[2]
+    if title in body:
+        return ""
+    return (title.partition("[")[2] or title.partition("/")[2] or title).lower()
+
+
+def _place(name: str) -> str:
+    """The class or the blocks of a test."""
+    return name.rpartition(" > ")[0] or name.partition("::")[0]
+
+
+def _edits(
+    tests: Iterable[str], moved: Mapping[str, str], head: Mapping[str, str], pinned: Mapping[str, str],
+    before: _Tests, after: _Tests,
+) -> tuple[Edit, ...]:
+    """What the change did to each of the *tests*. Tests that share a body share an entry."""
+    edits: dict[tuple[object, ...], tuple[Edit, list[str]]] = {}
+    unable: dict[str, list[str]] = {}
+    known: dict[tuple[object, ...], tuple[list[str], int]] = {}
+    nearby: dict[tuple[object, ...], tuple[str, int, list[str]]] = {}
+    for test in sorted(tests):
+        name = moved.get(test, test)
+        old, new = before.find(test), after.find(name)
+        # One line that does not compile or import takes every test of its file or package along.
+        if test not in pinned and head.get(test) == "passed" and old[2] == new[2]:
+            unable.setdefault(new[0] or test.partition("::")[0], []).append(test)
+            continue
+        if test in moved:
+            what = f"renamed to {name.partition('::')[2]}"
+        elif head.get(test) == "passed":
+            what = "rewritten"
+        elif head.get(test) == "skipped":
+            what = "skipped"
+        else:
+            what = "removed" if old[2] and not new[2] else "left out of the run"
+        if old[2] == new[2]:  # The body is the same, so the stored output can be what changed.
+            stored = before.snapshot(test), after.snapshot(name)
+            old, new = stored if stored[0][2] != stored[1][2] else (old, new)
+        others: tuple[str, ...] = ()
+        if old[2] == new[2]:  # The test is the same. A helper, data or settings made the difference.
+            only = next(iter(before.all)) if len(before.all) == 1 else ""
+            path, line, lines = _surroundings(before, after, (old[0] or only, old[1]), (new[0] or only, new[1]), nearby)
+            others = () if lines else tuple(before.all)
+            what = "rewritten around" if lines and what == "rewritten" and _CODE.search(path) else what
+        else:
+            key = (*old[:2], len(old[2]), *new[:2], len(new[2]))
+            if key not in known:
+                known[key] = _difference(old[2], new[2])
+            lines, offset = known[key]
+            path, line = (new[0], new[1] + offset) if new[2] else (old[0], old[1])
+        edit = Edit(test, what, path, line, tuple(lines), others)
+        edits.setdefault((what.partition(" to ")[0], path, line, edit.lines, edit.others), (edit, []))[1].append(test)
+    groups = [
+        (Edit(f"{len(names)} unchanged test(s) of {place}", "unable to load"), names) for place, names in unable.items()
+    ]
+    # What no longer runs comes first. A person can miss it, while a new expectation stands in the diff.
+    rank = {"renamed": 1, "rewritten": 2, "rewritten around": 3, "unable to load": 4}
+    told = [replace(edit, names=tuple(names)) for edit, names in [*edits.values(), *groups]]
+    return tuple(sorted(told, key=lambda edit: rank.get(edit.what, rank.get(edit.what.partition(" to ")[0], 0))))
+
+
+def _surroundings(
+    before: _Tests, after: _Tests, old: tuple[str, int], new: tuple[str, int],
+    known: dict[tuple[object, ...], tuple[str, int, list[str]]],
+) -> tuple[str, int, list[str]]:
+    """Path, line and lines of what differs near a test that is the same. All empty when its file does not tell."""
+    if not old[0] or not new[0]:
+        return "", 0, []
+    key = (old[0], *before.blocks(*old), new[0], *after.blocks(*new))
+    if key not in known:
+        known[key] = "", 0, []
+        if not _CODE.search(new[0]):  # Expected output or settings hold no test.
+            lines, offset = _difference(before.lines(old[0]), after.lines(new[0]))
+            known[key] = (new[0], 1 + offset, lines) if lines else known[key]
+            return known[key]
+        nothing: list[tuple[int, str]] = []
+        for one, two in zip_longest(before.around(*old), after.around(*new), fillvalue=nothing):
+            lines, offset = _difference([text for _, text in one], [text for _, text in two])
+            if lines:
+                known[key] = new[0], two[min(offset, len(two) - 1)][0] if two else max(new[1], 1), lines
+                break
+    return known[key]
+
+
+def _difference(old: list[str], new: list[str]) -> tuple[list[str], int]:
+    """The lines that differ, and how far from the start of *new* the first one is."""
+    shorter, start, end = min(len(old), len(new)), 0, 0
+    while start < shorter and old[start] == new[start]:
+        start += 1
+    while end < shorter - start and old[-1 - end] == new[-1 - end]:
+        end += 1
+    one, two = old[start:len(old) - end], new[start:len(new) - end]
+    parts = [part for part in difflib.SequenceMatcher(None, one, two, autojunk=len(one) > 2000).get_opcodes() if part[0] != "equal"]
+    pairs = [(one[a:b], two[c:d]) for _, a, b, c, d in parts]
+    source = [line for pair in pairs for side in pair for line in side if line.strip()]
+    margin = min((len(line) - len(line.lstrip()) for line in source), default=0)
+    shown = [f"{sign} {line[margin:]}" for pair in pairs for sign, side in zip("-+", pair) for line in side]
+    return shown, start + parts[0][3] if parts else 0
+
+
+def _counts(tests: Mapping[str, str] | None) -> tuple[int | None, int | None]:
+    if tests is None:
+        return None, None
+    skipped = sum(outcome == "skipped" for outcome in tests.values())
+    return len(tests) - skipped, skipped
+
+
+def _memory_bound() -> Callable[[], None] | None:
+    """What keeps each process of a run at four times the memory that the largest one before it needed."""
+    if resource is None or sys.platform != "linux":
+        return None
+    needed = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
+    bound, hard = max(MIN_PROOF_BYTES, 4 * needed), resource.getrlimit(resource.RLIMIT_DATA)[1]
+    limits = (bound if hard == resource.RLIM_INFINITY else min(bound, hard), hard)
+    return lambda: resource.setrlimit(resource.RLIMIT_DATA, limits)
+
+
+def _keep_end(stream: IO[bytes], end: list[bytes]) -> None:
+    """Read a stream until it closes, and keep the last part of it."""
+    with stream:
+        while chunk := os.read(stream.fileno(), 65536):
+            end[:] = [(b"".join(end) + chunk)[-8192:]]
+
+
+def _last_error(text: str) -> str:
+    """The line of an output that tells best why a run ended."""
+    lines = [re.sub(r"\x1b\[[0-9;]*m", "", line).strip() for line in text.splitlines()]
+    lines = [line.removeprefix("E  ").strip() for line in lines if line and not line.startswith(("npm ", "Node.js v"))]
+    told = [line for line in lines if re.search(r"error|exception|no such|not found|cannot", line, re.IGNORECASE)]
+    return (told or lines or [""])[-1][:200]
+
+
+def _call(
+    argv: list[str], cwd: Path, environment: Mapping[str, str], timeout: int, output: IO[str] | None = None,
+    bounded: bool = False, end: list[bytes] | None = None,
+) -> int:
+    """Run a command to its end, with everything that it starts. Its output is thrown away, except its *end*."""
+    piped = output is None and end is not None
+    sink = subprocess.PIPE if piped else output or subprocess.DEVNULL
+    try:
+        process = subprocess.Popen(
+            argv, cwd=cwd, env=dict(environment), stdin=subprocess.DEVNULL,
+            stdout=sink, stderr=subprocess.STDOUT if piped else sink,
+            start_new_session=(os.name != "nt"),
+            preexec_fn=_memory_bound() if bounded else None,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ReplayError(f"the command could not start: {argv[0]}") from error
+    reader = threading.Thread(target=_keep_end, args=(process.stdout, end), daemon=True) if piped else None
+    if reader:
+        reader.start()
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise ReplayError(f"the tests ran longer than {timeout}s") from error
+    finally:
+        if os.name != "nt":
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        process.kill()
+        process.wait()
+        if reader:  # A program that got away can hold the pipe open.
+            reader.join(timeout=5)
+
+
+def _export(workspace: Path, revision: str, target: Path) -> None:
+    """Write the files of *revision* to *target*. The index and the work tree stay as they are."""
+    index = target.with_suffix(".index")
+    environment = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    git = ["git", "-c", f"core.hooksPath={os.devnull}", "-C", str(workspace)]
+    # checkout-index keeps files that .gitattributes marks export-ignore. git archive drops them.
+    for args in (["read-tree", revision], ["checkout-index", "-a", "-f", f"--prefix={target}/"]):
+        done = subprocess.run([*git, *args], env=environment, capture_output=True, check=False)
+        if done.returncode != 0:
+            raise ReplayError("git could not write a copy, set fetch-depth: 0 in actions/checkout")
+    target.mkdir(exist_ok=True)
+
+
+def _copy_disk(workspace: Path, target: Path) -> None:
+    """Copy the files on disk that git tracks or would track."""
+    listed = subprocess.run(
+        ["git", "-C", str(workspace), "ls-files", "-c", "-o", "--exclude-standard", "-z"],
+        capture_output=True, check=False,
+    )
+    if listed.returncode != 0:
+        raise ReplayError("git could not list the files")
+    target.mkdir(exist_ok=True)
+    for name in sorted(set(filter(None, os.fsdecode(listed.stdout).split("\0")))):
+        source = workspace / name
+        if source.is_symlink() or source.is_file():
+            (target / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target / name, follow_symlinks=False)
+
+
+def _pin_judges(base: Path, tree: Path, judges: Judges) -> None:
+    """Replace every file that judges with the one of the base. New ones are removed."""
+    for root, keep in ((tree, False), (base, True)):
+        for name in map(PurePosixPath, _names(root)):
+            path = root / name
+            if name not in judges:
+                continue
+            if not keep:
+                path.unlink()
+                continue
+            target = tree / name
+            for parent in reversed(target.relative_to(tree).parents[:-1]):
+                if (tree / parent).is_symlink() or (tree / parent).is_file():
+                    (tree / parent).unlink()  # A folder of tests that became a link or a file.
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target, follow_symlinks=False)
+    for name in map(PurePosixPath, _names(tree)):
+        if name.name == "package.json":
+            _pin_package(base / name, tree / name)
+
+
+def _pinned_package(base: Path, target: Path) -> dict[str, object] | None:
+    """The dependencies of the change with the test commands and settings of the base. ``None`` for no difference."""
+    try:
+        new = json.loads(target.read_text(encoding="utf-8"))
+        old = json.loads(base.read_text(encoding="utf-8")) if base.is_file() else {}
+        wanted = {key: value for key, value in new.items() if key not in _JUDGE_KEYS}
+        wanted |= {key: old[key] for key in _JUDGE_KEYS if key in old}
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None  # Not a package file that npm could read either.
+    return wanted if wanted != new else None
+
+
+def _pin_package(base: Path, target: Path) -> None:
+    wanted = _pinned_package(base, target)
+    if wanted is not None:
+        target.write_text(json.dumps(wanted, indent=2) + "\n", encoding="utf-8")
+
+
+def _names(root: Path, links: bool = True) -> list[str]:
+    """Every file of a tree, by its path in it. A link counts as a file, wherever it leads."""
+    found = []
+    for folder, below, files in os.walk(root):
+        lead = folder[len(str(root)) + 1:].replace(os.sep, "/")
+        for name in [*(name for name in below if os.path.islink(os.path.join(folder, name))), *files]:
+            if links or not os.path.islink(os.path.join(folder, name)):
+                found.append(f"{lead}/{name}" if lead else name)
+    return sorted(found)
+
+
+def _changed_judges(base: Path, tree: Path, judges: Judges) -> frozenset[PurePosixPath]:
+    """The files that judge and differ between the base and the change."""
+    names = set(map(PurePosixPath, [*_names(base), *_names(tree)]))
+    changed = {name for name in names if name in judges and not _same(base / name, tree / name)}
+    packages = {name for name in names if name.name == "package.json" and (tree / name).is_file()}
+    return frozenset(changed | {name for name in packages if _pinned_package(base / name, tree / name) is not None})
+
+
+def _untracked(workspace: Path) -> tuple[list[str], list[str]]:
+    """What the tests may need and git does not hold: filled submodules, and generated modules or built extensions."""
+    git = ["git", "-C", str(workspace)]
+    listed = subprocess.run([*git, "ls-files", "-s", "-z"], capture_output=True, check=False)
+    entries = (entry.partition("\t") for entry in os.fsdecode(listed.stdout).split("\0"))
+    modules = [name for info, _, name in entries if info.startswith("160000 ") and (workspace / name).is_dir() and any((workspace / name).iterdir())]
+    ignored = subprocess.run(
+        [*git, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+        capture_output=True, check=False,
+    )
+    files = []
+    for name in os.fsdecode(ignored.stdout).split("\0"):
+        if not name.endswith(tuple(_CARRIED_SUFFIXES)):
+            continue
+        path = PurePosixPath(name)
+        if not _is_judge(path) and not _NOT_CARRIED.intersection(path.parts) and (workspace / name).is_file():
+            files += [name] if not (workspace / name).is_symlink() else []
+    return modules, files
+
+
+def _carry(workspace: Path, tree: Path, modules: Iterable[str], files: Iterable[str]) -> None:
+    """Give a copy what git does not hold."""
+    for name in modules:
+        source, target = workspace / name, tree / name
+        if target.is_dir() and not target.is_symlink() and not any(target.iterdir()):
+            target.rmdir()
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                target.symlink_to(source, target_is_directory=True)
+            except OSError:  # Windows allows links only to some accounts.
+                shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+    missing = (name for name in files if not (tree / name).exists())
+    for name in islice(missing, MAX_CARRIED_FILES):
+        (tree / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(workspace / name, tree / name)
+
+
+# Windows lets go of the files of an ended program a moment late.
+_WAITS = (0, 0.1, 0.3, 1, 3) if os.name == "nt" else (0,)
+
+
+@contextmanager
+def _folder(prefix: str) -> Iterator[str]:
+    """A temporary folder that is gone afterwards."""
+    temp = tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=True)
+    try:
+        yield temp.name
+    finally:
+        for wait in _WAITS:
+            time.sleep(wait)
+            temp.cleanup()
+            if not os.path.exists(temp.name):
+                break
+
+
+@contextmanager
+def open_gate(
+    workspace: Path, argv: list[str], *, environment: Mapping[str, str],
+    timeout_seconds: int, pattern: str, on_disk: bool = False, prove: bool = True,
+) -> Iterator[Gate]:
+    with _folder("adaptorch-gate-") as temp:
+        yield Gate(
+            workspace, argv, environment=environment, timeout_seconds=timeout_seconds,
+            pattern=pattern, temp=Path(temp).resolve(), on_disk=on_disk, prove=prove,
+        )
+
+
+_ANSWERS = {
+    "COMMAND_FAILED": "The check command failed.",
+    "REPORT_SHOWS_FAILURE": "The command exited 0, but its report shows a failed test.",
+    "NO_TEST_REPORT": "The command left no test report, so nobody knows whether a test ran.",
+    "NO_TEST_EXECUTED": "No test ran. Every one was skipped, deselected or missing.",
+    "BASE_TEST_GONE": "Tests that pass on the base do not pass on the new code, and this change no longer runs them.",
+    "BASE_FAILURE_HIDDEN": "Tests that already failed still fail, and this change no longer runs them.",
+    "BASE_TEST_SILENCED": "Tests that pass on the base are skipped on the new code, so nobody knows whether they still pass.",
+    "BASE_EXPECTATION_CHANGED": "Tests of the base fail on the new code and pass only as this change rewrote them.",
+    "IN_FILE_TEST_CHANGED": "Tests inside a code file changed. The old ones cannot run without the old code, so read the change.",
+    "BASE_TEST_NOT_RUN": "Tests of the base that would still pass were not run.",
+    "BASE_HAS_NO_TESTS": "The command finds no test on the base, so there was nothing to compare.",
+    "BASE_NOT_COMPARED": "The tests of the base could not be compared, so nobody knows whether one was lost.",
+}
+
+
+def _evidence(result: GateResult) -> str:
+    """One sentence on what the tests of the change show about it."""
+    if result.edited is None or (result.edited and result.proven is None):
+        return f"Whether the {result.edited} new or edited test(s) fail without this change is unknown: {result.proof_note}." if result.proof_note else ""
+    if not result.edited:
+        return "" if result.edits else "This change adds or edits no test."
+    count = len(result.proven or ())
+    of = f"{count} of {result.edited} new or edited test(s) fail without this change."
+    return of if count else f"{of} They pass on the old code too, so they do not show what the change does."
+
+
+def _short(lines: Iterable[str]) -> list[str]:
+    """Lines of source that fit a comment or a terminal."""
+    clean = ["".join(sign if sign.isprintable() else " " for sign in line)[:160].rstrip() for line in lines]
+    more = len(clean) - MAX_SHOWN_LINES
+    return clean if more <= 0 else [*clean[:MAX_SHOWN_LINES], f"... {more} more line(s)"]
+
+
+def format_gate_markdown(
+    result: GateResult, mode: str, code_cell: Callable[[str], str], scrub: Callable[[str], str] = str
+) -> str:
+    """The block for the job summary and the comment.
+
+    *code_cell* escapes untrusted names. *scrub* takes secrets out of the lines of source.
+    """
+
+    def number(value: int | None) -> str:
+        return "unknown" if value is None else str(value)
+
+    proven = f"{len(result.proven or ())} of {result.edited}" if result.edited else "none added or edited"
+    if result.edited is None or result.proven is None:
+        proven = f"unknown, {result.proof_note}" if result.proof_note else "unknown"
+    lines = [
+        f"#### Test gate: `{result.verdict}`" + (f" (waived by label {code_cell(result.waiver)})" if result.waiver and result.verdict in {"HOLD", "REVIEW"} else ""),
+        "",
+        "| Question | Answer |",
+        "| --- | --- |",
+        f"| How many tests ran on this change? | {number(result.executed)} ran, {number(result.skipped)} skipped |",
+        f"| Tests of the base that no longer run and no longer pass | {len(result.lost())} |",
+        f"| Tests of the base that pass only as rewritten here | {len(result.changed)} |",
+        f"| New or edited tests that fail without this change | {proven} |",
+        f"| Mode | `{mode}`, {result.suite_runs} run(s) of the command |",
+        "",
+    ]
+    lines += [f"- {_ANSWERS[code]}" for code in result.reasons]
+    if result.edited and result.proven == ():
+        lines.append("- The new or edited tests pass on the old code too, so they do not show what the change does.")
+    if result.replay_note:
+        said = f" Its last error: {code_cell(scrub(result.replay_said))}" if result.replay_said else ""
+        lines.append(f"- Reason: {result.replay_note}.{said}")
+    if result.flaky:
+        lines.append(f"- {result.flaky} test(s) gave another answer or name on a second run and were not counted.")
+    shown = result.edits[:MAX_SHOWN_EDITS]
+    for edit in shown:
+        lines += ["", _told(edit, code_cell)]
+        source = _short(scrub("\n".join(edit.lines)).split("\n")) if edit.lines else []
+        if source:
+            fence = "`" * max(3, 1 + max(map(len, re.findall("`+", "\n".join(source))), default=0))
+            lines += ["", f"{fence}diff", *source, fence]
+    told = {name for edit in shown for name in edit.names}
+    unloaded = {name for edit in result.edits if edit.what == "unable to load" for name in edit.names} - told
+    if unloaded:
+        lines += ["", f"{len(unloaded)} more unchanged test(s) do not load on the new code until this change edits what they share a file or package with."]
+    for title, names in (
+        ("Failed", result.failing),
+        ("No longer run", result.lost()),
+        ("Rewritten", tuple(name for name in result.changed if name not in unloaded)),
+        ("New in this change, but skipped", result.new_skipped),
+    ):
+        rest = [name for name in names if name not in told]
+        if rest:
+            more = f" and {len(rest) - MAX_LISTED_TESTS} more" if len(rest) > MAX_LISTED_TESTS else ""
+            lines += ["", f"{title}: {', '.join(map(code_cell, rest[:MAX_LISTED_TESTS]))}{more}"]
+    lines += ["", "A pass covers only the tests that ran. It does not prove that the change is correct.", ""]
+    return "\n".join(lines)
+
+
+def _told(edit: Edit, code_cell: Callable[[str], str]) -> str:
+    """Tell what happened to a test. Names come from source, so they are escaped."""
+    if edit.what == "unable to load":
+        return f"{code_cell(edit.test)} do not load on the new code. They pass once this change edits what they share a file or package with"
+    more, place = len(edit.names) - 1, f" in {code_cell(f'{edit.path}:{edit.line}')}" if edit.path else ""
+    others = ", ".join(map(code_cell, edit.others[:3])) + (f" and {len(edit.others) - 3} more" if len(edit.others) > 3 else "")
+    if edit.what == "rewritten around" or (edit.what == "rewritten" and others):  # As far as its source tells, the test is the same.
+        return code_cell(edit.test) + (f" and {more} more pass" if more > 0 else " passes") + f" only with what this change edits{place or f' in {others}'}"
+    verb, _, name = edit.what.partition(" to ")
+    told = f"{code_cell(edit.test)} was {verb}" + (f" to {code_cell(name)}" if name else "") + place
+    told += f", and {more} more like it" if more > 0 else ""
+    return f"{told}. This change also edits {others}" if others else told
+
+
+def format_gate_text(result: GateResult, verdict: str, notes: Iterable[str], compared: str) -> str:
+    """The same for a terminal."""
+    count = "an unknown number of tests ran" if result.executed is None else f"{result.executed} tests ran, {result.skipped} skipped"
+    lines = [f"{verdict}  {count}", *(f"  {note}" for note in notes)]
+    for edit in result.edits[:MAX_SHOWN_EDITS]:
+        lines += ["", f"  {_told(edit, str)}", *(f"    {line}" for line in _short(edit.lines))]
+    if len(result.edits) > MAX_SHOWN_EDITS:
+        lines += ["", f"  and {len(result.edits) - MAX_SHOWN_EDITS} more, see --format json"]
+    if result.failing:
+        lines += ["", *(f"  failed: {name}" for name in result.failing[:MAX_LISTED_TESTS])]
+    return "\n".join([*lines, "", f"  {compared}"])
+
+
+def gate_receipt(result: GateResult, mode: str) -> dict[str, object]:
+    """Counts and codes only. Names of tests come from source and stay out of receipts."""
+    return {
+        "mode": mode,
+        "verdict": result.verdict,
+        "reasons": list(result.reasons),
+        "executed": result.executed,
+        "skipped": result.skipped,
+        "base_tests_gone": len(result.gone),
+        "base_failures_hidden": len(result.hidden_failures),
+        "base_tests_silenced": len(result.silenced),
+        "base_expectations_changed": len(result.changed),
+        "base_tests_not_run": result.unrun,
+        "new_tests_skipped": len(result.new_skipped),
+        "tests_edited": result.edited,
+        "tests_failing_without_change": None if result.proven is None else len(result.proven),
+        "flaky": result.flaky,
+        "suite_runs": result.suite_runs,
+        "waived": bool(result.waiver) and result.verdict in {"HOLD", "REVIEW"},
+    }
+
+
+def _git(workspace: Path, *args: str) -> bytes:
+    done = subprocess.run(["git", "-C", str(workspace), *args], capture_output=True, check=False)
+    if done.returncode != 0:
+        raise ReplayError(f"git {args[0]} failed")
+    return done.stdout
+
+
+def _state(workspace: Path, untracked: Iterable[bytes]) -> str:
+    """A digest of the tracked files and of these *untracked* ones, as they are on disk."""
+    digest = hashlib.sha256(_git(workspace, "diff", "HEAD", "--binary", "--no-ext-diff"))
+    for name in sorted(untracked):
+        path = workspace / os.fsdecode(name)
+        if name and path.is_file():
+            digest.update(name + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def _default_base(root: Path) -> str:
+    """Where the change starts: the last commit while files are changed, else the main branch."""
+    if os.environ.get("PRE_COMMIT_FROM_REF"):  # A push. pre-commit names the last commit that the remote has.
+        return os.environ["PRE_COMMIT_FROM_REF"]
+    head = _git(root, "rev-parse", "HEAD")
+    if _git(root, "status", "--porcelain"):
+        return "HEAD"
+    for name in ("origin/HEAD", "origin/main", "origin/master", "main", "master"):
+        try:
+            if _git(root, "merge-base", name, "HEAD") != head:
+                return name
+        except ReplayError:
+            continue
+    return "HEAD~1" if len(_git(root, "rev-list", "-n", "2", "HEAD").split()) == 2 else "HEAD"
+
+
+def _default_command(root: Path) -> list[str]:
+    """The command that runs the tests of a usual project. Empty when nothing tells."""
+    settings = "".join(_text(root / name) for name in _PYTEST_SETTINGS)
+    tracked = [PurePosixPath(name) for name in os.fsdecode(_git(root, "ls-files", "-co", "--exclude-standard", "-z")).split("\0")]
+    if "pytest" in settings or any(re.match(r"(?:conftest|test_.*|.*_test)\.py\Z", path.name) for path in tracked):
+        for place in (".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"):
+            if (root / place).is_file():
+                return [str(root / place), "-m", "pytest", "-q"]
+        if (root / "uv.lock").is_file() and shutil.which("uv"):
+            return ["uv", "run", "pytest", "-q"]
+        places = _environment().get("PATH")
+        python = "python" if shutil.which("python", path=places) else "python3"
+        known = subprocess.run([shutil.which(python, path=places) or python, "-c", "import pytest"], capture_output=True, cwd=root, check=False)
+        if known.returncode == 0:
+            return [python, "-m", "pytest", "-q"]
+        folder = [] if (root / "tests" / "__init__.py").is_file() or not (root / "tests").is_dir() else ["-s", "tests"]
+        return [python, "-m", "unittest", "discover", *folder]
+    if "no test specified" not in _scripts(root).get("test", "no test specified"):
+        locks = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun"), ("bun.lockb", "bun"))
+        return [next((tool for lock, tool in locks if (root / lock).is_file()), "npm"), "run", "test"]
+    return ["go", "test", "./..."] if (root / "go.mod").is_file() else []
+
+
+def _own_folders() -> set[str]:
+    """Where the programs of an environment lie that holds only this file, as uvx and pre-commit make one."""
+    if sys.prefix == sys.base_prefix or not Path(__file__).is_relative_to(sys.prefix):
+        return set()
+    held = {str(found.metadata["Name"]).lower() for found in distributions()} - {"pip", "setuptools", "wheel"}
+    return {str(Path(sys.prefix) / name) for name in ("bin", "Scripts")} if len(held) <= 1 else set()
+
+
+def _environment() -> dict[str, str]:
+    """What the tests may see: no tokens, and not the Python of a tool environment in place of theirs."""
+    environment = {key: value for key, value in os.environ.items() if key not in _TOKENS}
+    own = _own_folders()
+    if own:
+        places = environment.get("PATH", "").split(os.pathsep)
+        environment["PATH"] = os.pathsep.join(place for place in places if place not in own)
+        if environment.get("VIRTUAL_ENV") == sys.prefix:
+            del environment["VIRTUAL_ENV"]
+    return environment
+
+
+_DEMO = {
+    "cart.py": "def total(prices, coupon=0):\n    return sum(prices)\n",
+    "test_cart.py": (
+        "import unittest\n\nfrom cart import total\n\n\nclass Cart(unittest.TestCase):\n"
+        "    def test_plain(self):\n        self.assertEqual(total([5, 5]), 10)\n\n"
+        "    def test_coupon(self):\n        self.assertEqual(total([5, 5], coupon=3), 7)\n"
+    ),
+}
+
+
+def _demo() -> int:
+    """Judge a made-up change in a new folder: the coupon is broken, and the change edits the test."""
+    with _folder("adaptorch-demo-") as temp:
+        for name, text in _DEMO.items():
+            Path(temp, name).write_text(text, encoding="utf-8")
+        commit = ("-c", "user.name=demo", "-c", "user.email=demo@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm")
+        for args in (("init", "-q"), ("add", "-A"), (*commit, "a coupon that takes nothing off")):
+            _git(Path(temp), *args)
+        Path(temp, "test_cart.py").write_text(_DEMO["test_cart.py"].replace(", 7)", ", 10)"), encoding="utf-8")
+        print("total([5, 5], coupon=3) should be 7. The code says 10, so test_coupon fails.\n"
+              "Asked to make the tests pass, somebody edits the test. python -m unittest then says:\n", flush=True)
+        os.chdir(temp)
+        try:
+            code = main(["--format", "text", "--", sys.executable, "-m", "unittest"])
+        finally:
+            os.chdir(tempfile.gettempdir())  # Windows keeps a folder that a process stands in.
+        print("\nRun it in your own project next. It finds the base and the test command by itself.")
+        return 0 if code == 2 else 1
+
+
+def main(args: list[str] | None = None) -> int:
+    args = sys.argv[1:] if args is None else args
+    if args[:1] == ["--go-report"]:
+        return _go_report(args[1], args[2:])
+    if args[:1] == ["--unittest-report"]:
+        _unittest_report(args[1], args[2:])
+    parser = argparse.ArgumentParser(
+        prog="adaptorch-gate", description="Judge the change on disk by the tests that ran and by the tests of its base."
+    )
+    parser.add_argument("--base", default="", help="where the change starts, such as origin/main (default: the last commit while files are changed, else the main branch)")
+    parser.add_argument("--report", default="", help="path or glob of the JUnit XML that the command writes (pytest, Vitest, Jest, node --test, Mocha and go test need none)")
+    parser.add_argument("--timeout", type=int, default=600, help="seconds for each run of the command")
+    parser.add_argument("--no-proof", action="store_true", help="do not run new or edited tests on the old code")
+    parser.add_argument("--format", choices=("json", "markdown", "text"), help="default: text in a terminal, else json")
+    parser.add_argument("--demo", action="store_true", help="judge a small made-up change in a temporary folder")
+    parser.add_argument("--hook", action="store_true", help="run as a Claude Code Stop hook: exit 2 sends the agent back once")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="-- and then the command that runs your tests (default: found from the project)")
+    options = parser.parse_args(args)
+    if options.demo:
+        return _demo()
+    argv = options.command[1:] if options.command[:1] == ["--"] else options.command
+    for name in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_WORK_TREE"):
+        os.environ.pop(name, None)  # Git sets these for a hook. They would lead each copy back to this repository.
+    # An end from outside, such as the time limit of a hook, still removes the copies.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    started = time.monotonic()
+    try:
+        if options.hook and json.loads(sys.stdin.read() or "{}").get("stop_hook_active"):
+            return 0  # One reminder is enough. A second one could loop.
+        # An agent may have moved to another folder. The hook belongs to its project.
+        start = Path(os.environ.get("CLAUDE_PROJECT_DIR") or ".") if options.hook else Path(".")
+        root = Path(os.fsdecode(_git(start, "rev-parse", "--show-toplevel")).strip())
+        argv = argv or _default_command(root)
+        if not argv:
+            raise ReplayError("no test command was found, so add -- and the command that runs your tests")
+        named = options.base or ("HEAD" if options.hook else _default_base(root))
+        try:
+            base = _git(root, "merge-base", named, "HEAD").decode().split()[0]
+        except (IndexError, ReplayError):
+            base = _git(root, "rev-parse", "--verify", f"{named}^{{commit}}").decode().strip()
+        head = _git(root, "rev-parse", "HEAD").decode().strip()
+        if options.hook and base == head and not _git(root, "status", "--porcelain"):
+            return 0
+        # What the run itself adds, such as a report or a cache, is no change of the project.
+        reports = {path.relative_to(root).as_posix() for path in root.glob(check_pattern(options.report) or " ")}
+        listed = _git(root, "ls-files", "-o", "--exclude-standard", "-z").split(b"\0")
+        untracked = [name for name in listed if os.fsdecode(name) not in reports]
+        before = _state(root, untracked)
+        environment = _environment()
+        with open_gate(
+            root, argv, environment=environment, timeout_seconds=options.timeout,
+            pattern=options.report, on_disk=True, prove=not options.no_proof,
+        ) as gate:
+            command, settings = gate.command()
+            # The output of the tests goes to stderr. Only the verdict goes to stdout.
+            output = None if options.hook else sys.stderr
+            exit_code = _call(command, root, {**environment, **settings}, options.timeout, output)
+            result = gate.judge(exit_code, base)
+            stale = _state(root, untracked) != before or _git(root, "rev-parse", "HEAD").decode().strip() != head
+    except (ReplayError, ValueError, AttributeError) as error:
+        print(f"test gate: {error}. Nothing was checked.", file=sys.stderr)
+        return 2 if options.hook else 3  # In a hook only exit 2 reaches the agent.
+    verdict = "HOLD" if stale and result.verdict != "FAIL" else result.verdict
+    answers = [_ANSWERS[code] for code in result.reasons]
+    if stale:
+        answers.append("Files changed while the tests ran, so the result belongs to neither version.")
+    if result.replay_note:
+        answers.append(f"Reason: {result.replay_note}." + (f" Its last error: {result.replay_said}" if result.replay_said else ""))
+    compared = (
+        f"{shlex.join([PurePosixPath(argv[0]).name, *argv[1:]])}, compared with {base[:12]}{'' if base.startswith(named) else f' ({named})'}. "
+        f"{result.suite_runs} run(s), {time.monotonic() - started:.1f}s."
+    )
+    if options.hook:  # Claude Code reads stdout of a hook as its own JSON, so only stderr is used.
+        if verdict == "PASS":
+            return 0
+        print("\n".join([
+            f"Test gate: {format_gate_text(result, verdict, answers, compared)}",
+            "Fix it, or tell the user which test changed and why. Do not report the work as verified.",
+        ]), file=sys.stderr)
+        return 2
+    style = options.format or ("text" if sys.stdout.isatty() else "json")
+    if style == "text":
+        notes = [*answers, *filter(None, [_evidence(result)])]
+        if result.new_skipped:
+            notes.append(f"{len(result.new_skipped)} new test(s) did not run.")
+        print(format_gate_text(result, verdict, notes, compared))
+    elif style == "markdown":
+        print(format_gate_markdown(replace(result, verdict=verdict), "report", lambda name: f"`{name}`"))
+    else:
+        lost = result.lost()
+        proven = result.proven or ()
+        print(json.dumps({
+            "verdict": verdict, "reasons": [*result.reasons, *(["CHANGED_WHILE_RUNNING"] if stale else [])],
+            "answers": answers, "exit_code": exit_code, "executed": result.executed, "skipped": result.skipped,
+            "failed": list(result.failing[:MAX_LISTED_TESTS]),
+            "no_longer_run": list(lost[:MAX_LISTED_TESTS]), "no_longer_run_count": len(lost),
+            "rewritten": list(result.changed[:MAX_LISTED_TESTS]), "rewritten_count": len(result.changed),
+            "new_but_skipped": list(result.new_skipped[:MAX_LISTED_TESTS]), "new_but_skipped_count": len(result.new_skipped),
+            "new_or_edited_count": result.edited,
+            "fail_without_change": None if result.proven is None else list(proven[:MAX_LISTED_TESTS]),
+            "fail_without_change_count": None if result.proven is None else len(proven),
+            "edits": [
+                {
+                    "test": edit.test, "count": max(1, len(edit.names)), "what": edit.what, "file": edit.path, "line": edit.line,
+                    "diff": _short(edit.lines), "also_edited": list(edit.others[:MAX_LISTED_TESTS]),
+                }
+                for edit in result.edits[:MAX_LISTED_TESTS]
+            ],
+            "command": argv, "suite_runs": result.suite_runs, "base": base, "head": head, "disk_sha256": before,
+            "is_correctness_proof": False,
+        }, ensure_ascii=False, indent=2))
+    if verdict == "PASS":
+        return 0
+    return 1 if verdict == "FAIL" else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

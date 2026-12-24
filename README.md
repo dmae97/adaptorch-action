@@ -34,7 +34,71 @@
   <a href="https://arxiv.org/abs/2602.16873"><img alt="arXiv 2602.16873" src="https://img.shields.io/badge/arXiv-2602.16873-b31b1b?style=flat-square&logo=arxiv&logoColor=white"></a>
 </p>
 
-**AdaptOrch PR Guard** is a GitHub Action that flags potential secrets, source edits without test changes, and workflow changes in pull requests. It works on PRs from developers and AI coding agents. The starter workflow reads the diff on your runner and writes to the GitHub Actions job summary. It needs no AdaptOrch account, API key or model provider.
+**AdaptOrch PR Guard** is a GitHub Action that shows what a pull request did to its tests: which ones really ran, which ones it hid or rewrote, and whether the new ones fail without the change. It also flags potential secrets, source edits without test changes, and workflow changes. It works on pull requests from developers and AI coding agents, runs on your runner and needs no AdaptOrch account, API key or model provider.
+
+## Check that the tests really ran
+
+![The job summary of a pull request that ran vitest -u. The test gate says REVIEW. It shows that the stored receipt was total: 7 and is now total: 10, and that the edited test does not fail without the change.](assets/test-gate-summary.svg)
+
+An exit code of 0 says that a process ended well. It does not say that a test ran, that it is still the test you wrote, or that a new test shows anything. The test gate answers these questions on each pull request. The picture shows its answer to a change that overwrote a snapshot with `vitest -u`. The test run itself was green.
+
+Save [this workflow](examples/adaptorch-test-gate.yml) as `.github/workflows/adaptorch-test-gate.yml` and set the install step and `check-command` for your project.
+
+```yaml
+      - uses: dmae97/adaptorch-action@v1.3.0
+        with:
+          comment-on-pr: 'false'
+          check-command: npm test
+          test-gate: report # enforce blocks the job
+```
+
+| Question | How the gate finds out |
+| --- | --- |
+| Did the tests run at all? | It reads the outcome of each test. A run that skipped every test is no pass. |
+| Did the change hide or rewrite a test? | It runs the same command on the new code with the test files, snapshots and mocks of the base, and compares test by test. |
+| Do the new tests show what the change does? | It runs the new and edited tests on the old code and counts those that fail there. `test-proof: 'false'` leaves this run out. |
+
+**No setup for the usual runners.** pytest, `python -m unittest`, Vitest, Jest, `node --test`, Mocha, `bun test`, `deno test` and `go test` work as they are, also behind `npm test`, `pnpm test` or `yarn test` when the script ends with the runner. For any other runner, write a JUnit file and name it in `test-report`.
+
+Try it on your machine before you add it. This needs Git, Python 3.10+ and [uv](https://docs.astral.sh/uv/), and no account:
+
+```sh
+uvx --from git+https://github.com/dmae97/adaptorch-skills@v1.3.0 adaptorch-gate --demo
+```
+
+| Verdict | What it means | With `enforce` |
+| --- | --- | --- |
+| `PASS` | Tests ran, and every test of the base that passed on the base still passes | Job passes |
+| `REVIEW` | Tests of the base fail on the new code and pass only as this change rewrote them. Or the base could not be compared | Job fails until someone with triage access adds the label `adaptorch-reviewed` |
+| `HOLD` | No test ran. Or a test of the base no longer passes and this change no longer runs it | Same as `REVIEW` |
+| `FAIL` | The command failed, or it exited 0 while its report shows a failed test | Job fails. No label helps |
+
+For each test in question the summary shows the file, the line, and the old next to the new source, and an annotation marks the line in the pull request. When the test itself is the same, it shows what changed around it, such as a helper or a `beforeEach`. How many new tests fail without the change never alters the verdict.
+
+Start with `report`. It writes the verdict to the job summary and never blocks. Move to `enforce` when the verdicts of your last pull requests make sense to you.
+
+A failed job stops a merge only when the branch requires that job. Add `test-gate` as a required status check in a [ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets). For a private repository, rulesets need a paid GitHub plan.
+
+The label counts for the commit it was added on. After a new push, remove it and add it again. The example workflow starts a run when a label changes.
+
+**Which files count as tests.** Everything in a folder called `test`, `tests`, `__tests__`, `spec`, `specs`, `testdata`, `__snapshots__`, `__mocks__` or `__fixtures__`, in a folder such as `Shop.Tests`, the usual file names of the runners above, stored snapshots, and the settings of the runners. The gate also takes the names in `python_files` from your pytest settings, such as the `tests.py` of a Django app, the files that your test report names, and data files that a test names and no code does. A file that your code imports counts as code.
+
+**What we measured, 2026-12-25.** We ran the gate on the last 20 code changes of 14 open source projects in Python, JavaScript and Go. None of them was used to make the rules for the verdicts. Of these 280 changes, 258 pass their own tests on our machine and could be judged.
+
+- 18 of 258 got `REVIEW` or `HOLD`: 7%, with a 95% interval of 4% to 11%, and of 3% to 12% when whole projects are resampled. Each one was compared with its diff. Every time the change had altered, skipped or dropped a test of the base that fails on the new code. So this is how often a person has to look, not a count of bugs.
+- The command ran 2.8 times per change on average, the first run included.
+- 143 changes added or edited tests. In 122 of them at least one of these tests fails without the change.
+- In 18 changes that we wrote to hide a failing test, `enforce` stopped 15, and v1.2.2 stopped 1. All 6 honest ones passed. Our own cases do not tell how often this happens in real projects.
+
+Rates differ between projects. Earlier versions of the gate flagged 34 of 280 changes in another 14 projects (12%, interval 9% to 17%), and 12 of 49 in an app that takes AI-written pull requests (24%, 15% to 38%).
+
+**What it misses.** These pass: code that recognizes the input of a test, product code that patches the test runner or its report from inside the test process or takes tests out of the run, and a `check-command` that runs only part of the suite. Tests inside a code file, such as a doctest or a Rust `mod tests`, cannot run without the code around them. When an old one changes, the gate says `REVIEW` and shows it. A new test that is skipped from the start passes too, but the summary names it. Protect `.github/workflows` with a CODEOWNERS rule, because a pull request can change the command itself. An agent whose token may edit labels can add the waiver label itself. A `PASS` covers only the tests that ran. It does not prove that the change is correct.
+
+**What it runs.** Your tests, with your runner's permissions, as `check-command` does. AdaptOrch and GitHub tokens are removed from the environment first. New tests on the old code get at most three times the time of the first run (at least 60 seconds) and, on Linux, four times its memory (at least 2 GB), because a test of a repaired endless loop would hang there. Do not use it with `pull_request_target`.
+
+**What it shows.** Up to 12 changed lines for each of 5 tests appear in the job summary and, if you turn it on, in the pull request comment. Lines that look like credentials are redacted. SARIF and receipts hold places and counts, never source.
+
+The [guide](https://github.com/dmae97/adaptorch-skills/blob/main/docs/test-gate.md) describes the steps, the pre-push hook and related tools.
 
 ## Add a read-only pull request check
 
@@ -74,8 +138,10 @@ jobs:
 | Large PR | Advises on review scope | Split the PR or configure a size gate with `max-pr-size`. |
 | Shallow history or a truncated scan | May miss changes | Set `fetch-depth: 0`, check the base ref and split diffs beyond the scan cap. |
 | No local test command | Reports `SKIP` | Run your suite separately or set `check-command` after installing dependencies on a trusted runner. |
+| Test gate says `REVIEW` or `HOLD` | Warns, or fails the job with `test-gate: enforce` | Compare the old and the new line in the summary. Confirm that each removal or new expectation is intended. |
+| No new test fails without the change | Shown in the summary | For a bug fix, ask for a test that fails on the old code. |
 
-**Can it verify that an agent ran tests?** A file count cannot establish that. An optional `check-command` records a process exit code. A zero exit code alone does not show that meaningful tests ran. For a local review of weakened assertions and test execution, see [AdaptOrch CLI and MCP](https://github.com/dmae97/Adaptorch-MCP) or [the next steps after a warning](https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=docs#github-review). None of these checks proves correctness.
+**Can it verify that an agent ran tests?** A file count or an exit code cannot establish that. [Turn on the test gate](#check-that-the-tests-really-ran) to count the tests that ran and to replay the tests of the base. For more, see [the next steps after a warning](https://adaptorch.com/ai-pr-review/?utm_source=github&utm_medium=action&utm_campaign=pr_checks&utm_content=docs#github-review). None of these checks proves correctness.
 
 **Can I use it on fork PRs?** Keep the starter read-only. For a sticky comment on trusted PRs, grant `pull-requests: write` and change `comment-on-pr` to `'true'`. Comments call the GitHub API and can expose filenames to PR readers. The starter keeps this off. A guide link is a normal hyperlink. The guard sends no click or install events.
 
@@ -117,7 +183,7 @@ PESCO-LITE classifies every PR deterministically from open structural signals (d
 | `PARALLEL_MODULE_SPLIT` | `MEDIUM` / `HIGH` | `L` diff or ≥ 3 uncoupled/lightly coupled code modules touched without cycles | Split review across topological waves (`pesco-plan-json.module_graph.waves`) before integration |
 | `ESCALATE_GUARD` | `HIGH` / `BLOCKED` | `XL` diff, secret/sensitive-file alert, `max-pr-size` exceeded, `fail-on-zero-tests`, or failed `check-command` | Block or split PR and resolve guard findings before merge |
 
-### Seven ordered PESCO-LITE structural checks (`pesco-checks`)
+### Ordered PESCO-LITE checks (`pesco-checks`)
 
 | Order | Check | States | What it checks |
 | ---: | --- | --- | --- |
@@ -128,6 +194,7 @@ PESCO-LITE classifies every PR deterministically from open structural signals (d
 | 5 | `module-blast-radius` | `PASS` / `WARN` | Counts distinct code modules across 100% of changed files, extracts static cross-module imports (Python AST + relative dir imports, JS/TS, Go, Rust braced `use`/`mod`), computes transitive downstream impact and exported-symbol counts (integers only), detects circular dependencies via iterative Tarjan SCC, and builds dependency-first topological review waves |
 | 6 | `diff-integrity` | `PASS` / `WARN` | Flags shallow clones (`fetch-depth: 1`), streaming raw diffs exceeding the 4 MiB hunk scan cap, or capped secret-alert / CI-hazard lists (> 25) |
 | 7 | `local-check-command` | `PASS` / `FAIL` / `SKIP` | Optional `shell=False` command with stripped `AO_*`/`GITHUB_TOKEN` env, background stdout draining, process-group timeout termination, and bounded SHA-256 output hashing |
+| 8 | `test-gate` | `PASS` / `WARN` / `FAIL` | Present only when `test-gate` is `report` or `enforce`. Tests that ran, and the tests of the base on the new code. A change it questions is never `LOW` risk |
 
 ---
 
@@ -151,10 +218,14 @@ PESCO-LITE classifies every PR deterministically from open structural signals (d
 | --- | --- | --- |
 | `check-command` | — | Optional single local command (`shell=False`, stripped secret env) in keyless mode (e.g. `pytest -q`). |
 | `check-timeout-seconds` | `'300'` | Timeout in seconds for `check-command` (`5`–`3600`). |
+| `test-gate` | `'off'` | `off`, `report` or `enforce`. Needs `check-command`. Reads the outcome of each test and replays the tests of the base on the new code. |
+| `test-proof` | `'true'` | Runs new and edited tests on the old code and shows how many fail there. One more run when tests changed. |
+| `test-report` | — | Workspace-relative path or glob ending in `.xml` that `check-command` writes. Leave empty for the [runners that need no setup](#check-that-the-tests-really-ran). Matching files are deleted before the run, and a file that git tracks is refused. |
+| `gate-waiver-label` | `'adaptorch-reviewed'` | Label that lets a `HOLD` or `REVIEW` through in `enforce` mode, in the run that adding it starts. A `FAIL` is never waived. |
 | `fail-on-secrets` | `'true'` | Fail when potential secrets or sensitive files appear in the PR diff. |
 | `fail-on-zero-tests` | `'false'` | Fail when executable source files change with `0` test files updated. |
 | `max-pr-size` | `'off'` | Optional size gate: `off`, `S`, `M`, `L`, or `XL`. |
-| `annotations` | `'true'` | Emit inline `::error`/`::warning` annotations for secret alerts, CI touches, and shallow clones. |
+| `annotations` | `'true'` | Emit inline `::error`/`::warning` annotations for secret alerts, tests of the base that changed, CI touches, and shallow clones. |
 | `sarif-file` | — | Optional new workspace-relative path to write a SARIF 2.1.0 report (zero raw secrets). |
 | `receipt-file` | — | Optional new workspace-relative path to write a Zero-Source receipt JSON. |
 | `diff-base-ref` | auto | Explicit base git ref (defaults to `origin/${GITHUB_BASE_REF}`, event base SHA, or `HEAD~1`). |
@@ -180,7 +251,11 @@ PESCO-LITE classifies every PR deterministically from open structural signals (d
 | `pesco-topology` | `SINGLE_PASS`, `SEQUENTIAL_CHECKLIST`, `PARALLEL_MODULE_SPLIT`, or `ESCALATE_GUARD` |
 | `pesco-risk` | `LOW`, `MEDIUM`, `HIGH`, or `BLOCKED` |
 | `pesco-reason` | Concise deterministic rationale (lists all triggered blockers) |
-| `pesco-checks` | Ordered check trace (`secret-hygiene`, `diff-scope`, `test-coverage-touch`, `ci-workflow-touch`, `module-blast-radius`, `diff-integrity`, `local-check-command`) |
+| `pesco-checks` | Ordered check trace (`secret-hygiene`, `diff-scope`, `test-coverage-touch`, `ci-workflow-touch`, `module-blast-radius`, `diff-integrity`, `local-check-command`, and `test-gate` when it is on) |
+| `gate-verdict` / `gate-reasons` | `PASS`, `REVIEW`, `HOLD` or `FAIL`, and its reason codes, when `test-gate` is on |
+| `tests-executed` / `tests-skipped` | Tests that ran or were skipped on this change, or `unknown` |
+| `base-tests-gone` / `base-tests-changed` / `gate-suite-runs` | Tests of the base that no longer run and no longer pass, tests that pass only as rewritten, and how often the command ran |
+| `tests-edited` / `tests-failing-before` | New and edited tests, and those of them that fail on the old code, or `unknown` |
 | `pesco-plan-json` | Deterministic JSON review stage plan (`adaptorch.pesco-lite-plan/v1`) |
 | `sarif-sha256` / `receipt-sha256` | SHA-256 digests of generated SARIF 2.1.0 and Zero-Source receipt files |
 | `pr-size` / `additions` / `deletions` | Diff size bucket (`XS`–`XL`) and total line counts |
@@ -241,7 +316,7 @@ Use `review_stages` in order: review earlier `module_graph.waves` before their i
 No. Omit `api-key` to run keyless local PESCO-LITE mode with zero outbound API calls (only optional sticky PR comments call the GitHub API using `github-token`).
 
 **Does it emit raw secret values or source code into logs, SARIF, or receipts?**
-No. Secret findings emit rule name, file path, and line number only. SARIF `partialFingerprints` hash only rule ID, URI, line, and subrule. Zero-Source receipts record only canonical SHA-256 digests, counts, and check statuses.
+No. Secret findings emit rule name, file path, and line number only. With `test-gate` on, the job summary and the optional comment show up to 12 changed lines of each test in question, with credentials redacted. SARIF `partialFingerprints` hash only rule ID, URI, line, and subrule. Zero-Source receipts record only canonical SHA-256 digests, counts, and check statuses.
 
 **How does it handle Python, JS/TS, Go, and Rust cross-module dependencies?**
 When `actions/checkout` provides local source files, `review_graph.py` extracts imports across changed source modules (AST for Python, import/use patterns for JS/TS, Go, and Rust), detects circular dependencies with iterative Tarjan SCC, and outputs dependency-first review waves. Symlinks pointing outside `GITHUB_WORKSPACE` are ignored.

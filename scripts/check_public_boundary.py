@@ -18,7 +18,9 @@ ALLOWED = {
     "action.yml",
     "assets/adaptorch-logo.svg",
     "assets/adaptorch-pesco-lite-hero.svg",
+    "assets/test-gate-summary.svg",
     "examples/adaptorch-pr-guard.yml",
+    "examples/adaptorch-test-gate.yml",
     "github_action/git_diff.py",
     "github_action/main.py",
     "github_action/pesco_lite.py",
@@ -26,10 +28,12 @@ ALLOWED = {
     "github_action/receipt.py",
     "github_action/review_graph.py",
     "github_action/sarif.py",
+    "github_action/test_gate.py",
     "github_action/tests/mock_server.py",
     "github_action/tests/test_action.py",
     "github_action/tests/test_git_diff_and_pr.py",
     "github_action/tests/test_review_graph_and_upgrades.py",
+    "github_action/tests/test_test_gate.py",
     "scripts/check_public_boundary.py",
     *(CLIENT + name for name in (
         "__init__.py", "client.py", "config.py", "errors.py", "json_limits.py",
@@ -45,6 +49,7 @@ ALLOWED_INTERNAL_IMPORTS = {
     "receipt",
     "review_graph",
     "sarif",
+    "test_gate",
 }
 FORBIDDEN_SUFFIXES = {".so", ".pyd", ".pyc", ".pyo", ".whl", ".wasm", ".rs", ".dll", ".dylib"}
 

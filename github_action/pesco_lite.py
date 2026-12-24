@@ -7,7 +7,7 @@ AdaptOrch engine algorithms, learned weights, or server-side verdict logic.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from git_diff import CheckOutcome, GitDiffBundle
@@ -74,6 +74,35 @@ class PescoLiteAdvice:
         if self.module_graph is not None:
             payload["module_graph"] = self.module_graph.to_payload()
         return payload
+
+
+def with_test_gate(
+    advice: PescoLiteAdvice, verdict: str, reasons: tuple[str, ...], *, blocked: bool
+) -> PescoLiteAdvice:
+    """Add the test gate as the last check. A change the gate questions is never LOW risk."""
+    status = "PASS" if verdict == "PASS" else ("FAIL" if blocked or verdict == "FAIL" else "WARN")
+    detail = verdict + (f" ({', '.join(reasons)})" if reasons else "")
+    checks = (*advice.checks, PescoLiteCheck(name="test-gate", status=status, detail=detail))
+    if verdict == "PASS" or advice.risk == RISK_BLOCKED:
+        return replace(advice, checks=checks)
+    if blocked:
+        return replace(
+            advice,
+            checks=checks,
+            topology=TOPOLOGY_ESCALATE_GUARD,
+            risk=RISK_BLOCKED,
+            reason=f"Blocked by test-gate ({detail}); read which tests changed before merge.",
+        )
+    floor = RISK_MEDIUM if verdict == "REVIEW" else RISK_HIGH
+    order = (RISK_LOW, RISK_MEDIUM, RISK_HIGH, RISK_BLOCKED)
+    sequential = advice.topology == TOPOLOGY_SINGLE_PASS
+    return replace(
+        advice,
+        checks=checks,
+        topology=TOPOLOGY_SEQUENTIAL_CHECKLIST if sequential else advice.topology,
+        risk=max(advice.risk, floor, key=order.index),
+        reason=f"The test gate says {detail}. Read the tests of this change first.",
+    )
 
 
 def _top_level_module(rel_path: str) -> str:
