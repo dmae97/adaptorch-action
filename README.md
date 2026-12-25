@@ -52,13 +52,15 @@ Save [this workflow](examples/adaptorch-test-gate.yml) as `.github/workflows/ada
           test-gate: report # enforce blocks the job
 ```
 
+The gate compares with the base of the pull request. In a workflow of your own, set `fetch-depth: 0` in `actions/checkout`, as the linked one does.
+
 | Question | How the gate finds out |
 | --- | --- |
 | Did the tests run at all? | It reads the outcome of each test. A run that skipped every test is no pass. |
 | Did the change hide or rewrite a test? | It runs the same command on the new code with the test files, snapshots and mocks of the base, and compares test by test. |
 | Do the new tests show what the change does? | It runs the new and edited tests on the old code and counts those that fail there. `test-proof: 'false'` leaves this run out. |
 
-**No setup for the usual runners.** pytest, `python -m unittest`, Vitest, Jest, `node --test`, Mocha, `bun test`, `deno test` and `go test` work as they are, also behind `npm test`, `pnpm test` or `yarn test` when the script ends with the runner. For any other runner, write a JUnit file and name it in `test-report`. Name it there too when your command already asks for a report of its own, such as `pytest --junitxml=out.xml`.
+**No setup for the usual runners.** pytest, `python -m unittest`, Vitest, Jest, `node --test`, Mocha, `bun test`, `deno test` and `go test` work as they are, also behind `npm test`, `pnpm test` or `yarn test` when the script ends with the runner. The gate turns the watch mode of Vitest and Jest off. For any other runner, write a JUnit file and name it in `test-report`. Name it there too when your command already asks for a report of its own, such as `pytest --junitxml=out.xml`.
 
 Try it on your machine before you add it. This needs Git, Python 3.10+ and [uv](https://docs.astral.sh/uv/), and no account:
 

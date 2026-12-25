@@ -94,13 +94,14 @@ _DATA = re.compile(r"\.(?:csv|html?|jsonl?|out|sql|svg|tsv|txt|xml|ya?ml)\Z")
 _CODE = re.compile(
     r"\.(?:[cm]?[jt]sx?|cc?|cpp|cs|cxx|exs?|go|hh?|hpp|java|kts?|php|pyi?|pyx|rb|rs|scala|sh|svelte|swift|vue)\Z"
 )
-# What makes a runner write one entry for each test, next to what it prints.
+# What makes a runner write one entry for each test, next to what it prints. Some scripts wait for the next edit
+# after the tests, and the gate would wait with them.
 _FLAGS = {
     "bun": ("--reporter=junit", "--reporter-outfile={xml}"),
     "deno": ("--junit-path={xml}",),
-    "jest": ("--json", "--outputFile={json}"),
+    "jest": ("--watch=false", "--watchAll=false", "--json", "--outputFile={json}"),
     "mocha": ("--reporter=xunit", "--reporter-option=output={xml}"),
-    "vitest": ("--reporter=default", "--reporter=json", "--outputFile.json={json}"),
+    "vitest": ("--run", "--reporter=default", "--reporter=json", "--outputFile.json={json}"),
 }
 # Tests that live inside a code file: a test module in Rust, and in-source tests of Vitest.
 _INSIDE = re.compile(r"^[ \t]*(?:#\[cfg\(test\)\]|if\s*\(\s*import\.meta\.vitest)", re.MULTILINE)
@@ -735,6 +736,8 @@ class Gate:
             _copy_disk(self._workspace, tree)
         else:
             _export(self._workspace, "HEAD", tree)
+        for copy in (base_tree, tree):
+            _drop_caches(copy)
         judges = Judges(
             _named_files(self._argv) | _test_files(base_tree, tree, self._argv, head), _called_tests(base_tree, tree)
         )
@@ -1642,6 +1645,21 @@ def _copy_disk(workspace: Path, target: Path) -> None:
         if source.is_symlink() or source.is_file():
             (target / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target / name, follow_symlinks=False)
+
+
+def _drop_caches(tree: Path) -> None:
+    """Take out what Python compiled. It goes by size and second, so the new test could run in place of the old one."""
+    for folder, below, _ in os.walk(tree):
+        cache = Path(folder, "__pycache__")
+        if cache.name not in below:
+            continue
+        if cache.is_symlink():  # What it leads to belongs to somebody else.
+            cache.unlink()
+            continue
+        sources = tuple(f"{path.stem}." for path in Path(folder).glob("*.py"))
+        for path in list(cache.iterdir()):
+            if path.name.startswith(sources) and not path.is_dir():
+                path.unlink()
 
 
 def _pin_judges(base: Path, tree: Path, judges: Judges) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import py_compile
 import re
 import shutil
 import subprocess
@@ -22,8 +23,8 @@ ACTION = ROOT / "github_action" / "main.py"
 sys.path.insert(0, str(ROOT / "github_action"))
 
 from test_gate import (  # noqa: E402
-    _ALWAYS_SKIPPED, Edit, GateResult, Judges, _data_files, _default_command, _edits, _folder, _inside_edits, _is_judge, _last_error, _named_files,
-    _names, _pin_package, _ratio, _renamed, _reporting, _runner, _test_files, _Tests, check_pattern, format_gate_markdown,
+    _ALWAYS_SKIPPED, Edit, GateResult, Judges, _data_files, _default_command, _drop_caches, _edits, _folder, _inside_edits, _is_judge, _last_error,
+    _named_files, _names, _pin_package, _ratio, _renamed, _reporting, _runner, _test_files, _Tests, check_pattern, format_gate_markdown,
     open_gate, parse_json, parse_junit,
 )
 
@@ -717,9 +718,12 @@ class Runners(unittest.TestCase):
         with TemporaryDirectory() as temp:
             root, target = Path(temp), Path("/t/head")
             write(root, {"package.json": '{"scripts": {"test": "vitest run"}}'})
-            flags = ["--reporter=default", "--reporter=json", f"--outputFile.json={target.with_suffix('.json')}"]
+            flags = ["--run", "--reporter=default", "--reporter=json", f"--outputFile.json={target.with_suffix('.json')}"]
             for command, extra in (("npm test", ["--", *flags]), ("npm test -- a", flags), ("pnpm test", flags), ("npx vitest run", flags)):
                 self.assertEqual(_reporting(command.split(), root, target), ([*command.split(), *extra], {}), command)
+            # react-scripts looks for exactly this word before it turns the watch mode on.
+            command, _ = _reporting(["npx", "react-scripts", "test"], root, target)
+            self.assertEqual(command[3:], ["--watch=false", "--watchAll=false", "--json", f"--outputFile={target.with_suffix('.json')}"])
             command, settings = _reporting(["go", "test", "./..."], root, target)
             self.assertEqual((command[-6:], settings), (["--go-report", str(target.with_suffix(".json")), "go", "test", "-json", "./..."], {}))
             command, settings = _reporting(["node", "--test"], root, target)
@@ -1050,6 +1054,33 @@ class OnDisk(GateCase):
         self.commit({"run_tests.py": runner, ".gitignore": BASE[".gitignore"]})
         write(self.repo, {"cart.py": FIXED + "\n"})
         self.assertEqual(self.run_local()[1]["reasons"], ["CHANGED_WHILE_RUNNING"])
+
+    def test_a_compiled_new_test_does_not_run_in_place_of_the_old_one(self) -> None:
+        # Python takes a compiled file for current when size and second fit. This kind it never checks.
+        unchecked = py_compile.PycInvalidationMode.UNCHECKED_HASH
+        self.commit({".gitignore": "report.xml\n", "test_cart_unit.py": WithUnittest.CASES})
+        git(self.repo, "tag", "-f", "base")
+        write(self.repo, {"test_cart_unit.py": WithUnittest.CASES.replace("coupon=3), 7)", "coupon=0), 10)")})
+        cached = Path(py_compile.compile(str(self.repo / "test_cart_unit.py"), invalidation_mode=unchecked))
+        done = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "github_action" / "test_gate.py"), "--format", "json", "--", sys.executable, "-m", "unittest"],
+            cwd=self.repo, capture_output=True, text=True, encoding="utf-8", check=False, env={**os.environ, "PYTHONUTF8": "1"},
+        )
+        self.assertEqual(json.loads(done.stdout or "{}").get("rewritten"), ["test_cart_unit.Cart::test_coupon"], done.stdout + done.stderr)
+        self.assertTrue(cached.is_file())  # the one of the project stays
+        self.commit({})  # A commit can hold the compiled file too.
+        command = f'"{Path(sys.executable).as_posix()}" -m unittest'
+        self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1, command=command, AO_TEST_REPORT="")
+
+    def test_only_what_python_would_take_for_a_source_is_dropped(self) -> None:
+        files = {"a.py": "", "__pycache__/a.cpython-312-pytest-9.2.0.pyc": "", "__pycache__/ab.cpython-312.pyc": "", "b/__pycache__/a.cpython-312.pyc": ""}
+        outside = self.temp / "outside" / "a.cpython-312.pyc"
+        write(self.temp, {"outside/a.cpython-312.pyc": "", **{f"copy/{name}": body for name, body in files.items()}, "copy/c/a.py": ""})
+        if os.name != "nt":
+            (self.temp / "copy" / "c" / "__pycache__").symlink_to(outside.parent, target_is_directory=True)
+        _drop_caches(self.temp / "copy")
+        self.assertEqual(_names(self.temp / "copy"), ["__pycache__/ab.cpython-312.pyc", "a.py", "b/__pycache__/a.cpython-312.pyc", "c/a.py"])
+        self.assertTrue(outside.is_file())
 
     def test_base_and_format_have_sensible_defaults(self) -> None:
         git(self.repo, "checkout", "-q", "-b", "work")
