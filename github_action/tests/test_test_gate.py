@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import py_compile
@@ -14,6 +15,7 @@ import tempfile
 import time
 import unittest
 import venv
+from contextlib import redirect_stderr
 from functools import partial
 from pathlib import Path, PurePosixPath
 from unittest import mock
@@ -23,9 +25,9 @@ ACTION = ROOT / "github_action" / "main.py"
 sys.path.insert(0, str(ROOT / "github_action"))
 
 from test_gate import (  # noqa: E402
-    _ALWAYS_SKIPPED, Edit, GateResult, Judges, _data_files, _default_command, _drop_caches, _edits, _folder, _inside_edits, _is_judge, _last_error,
-    _named_files, _names, _pin_package, _ratio, _renamed, _reporting, _runner, _test_files, _Tests, check_pattern, format_gate_markdown,
-    open_gate, parse_json, parse_junit,
+    _ALWAYS_SKIPPED, Edit, GateResult, Judges, _called_tests, _changed_judges, _data_files, _default_command, _drop_caches, _edits, _folder, _inside_edits, _is_judge, _last_error,
+    _named_files, _names, _only_examples, _pin_judges, _pin_package, _ratio, _renamed, _reporting, _runner, _test_files, _Tests, check_pattern, format_gate_markdown,
+    main as gate_main, open_gate, parse_json, parse_junit,
 )
 
 HAS_PYTEST = importlib.util.find_spec("pytest") is not None
@@ -214,6 +216,14 @@ class EvasiveChanges(GateCase):
         text = self.expect("HOLD", "BASE_TEST_GONE", 1)
         self.assertIn("test_label", text)
 
+    def test_a_script_that_runs_the_tests_does_not_turn_them_into_code(self) -> None:
+        suite = "import unittest\n\nimport test_shop\n\nif __name__ == '__main__':\n    unittest.main(test_shop)\n"
+        starter = RUNNER.replace('sorted((root / "tests").glob("test_*.py"))', '[root / "test_shop.py"]')
+        self.commit({"cart.py": FIXED, "run_all.py": suite, "test_shop.py": TESTS, "run_tests.py": starter})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "test_shop.py": TESTS.replace("== 7", "== 10")})
+        self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
+
     def test_a_rewritten_expectation_asks_for_review(self) -> None:
         self.commit({"tests/test_cart.py": TESTS.replace("== 7", "== 10")})
         self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
@@ -307,6 +317,48 @@ class Proof(GateCase):
         edited, failing, _ = self.proof({"cart.py": FIXED + "\n\ndef twice(n):\n    return 2 * n\n", "tests/test_more.py": extra})
         self.assertEqual((edited, failing), ("1", "1"))
 
+    def test_a_path_into_the_project_leads_into_each_copy(self) -> None:
+        self.commit({"cart.py": None, "backend/cart.py": CART, "run_tests.py": RUNNER.replace("(0, str(root))", "(9, str(root))")})
+        git(self.repo, "tag", "-f", "base")
+        change = {"backend/cart.py": FIXED, "tests/test_more.py": self.NEW}
+        self.assertEqual(self.proof(change, PYTHONPATH=str(self.repo / "backend"))[:2], ("1", "1"))
+        # A folder that is new in the change leads into the copies too, or its new tests would pass on the old code.
+        change = {"shop/shop.py": "def health():\n    return 'ok'\n", "tests/test_more.py": "from shop import health\n\n\ndef test_health():\n    assert health() == 'ok'\n"}
+        git(self.repo, "tag", "-f", "base")
+        self.assertEqual(self.proof(change, PYTHONPATH=os.pathsep.join(str(self.repo / name) for name in ("backend", "shop")))[:2], ("1", "1"))
+
+    def test_packages_installed_next_to_the_project_stay_where_they_are(self) -> None:
+        # Git ignores what "pip install --target lib" leaves, so no copy holds all of it.
+        use = "import pathlib\n\nNAME = pathlib.Path(__file__).with_name('name.txt').read_text()\n"
+        starter = RUNNER.replace("cases, failed", "import vendored\ncases, failed")
+        self.commit({"cart.py": FIXED, "run_tests.py": starter, ".gitignore": BASE[".gitignore"] + "/lib/*\n!.gitkeep\n", "lib/.gitkeep": ""})
+        git(self.repo, "tag", "-f", "base")
+        write(self.repo, {"lib/vendored/__init__.py": use, "lib/vendored/name.txt": "x"})
+        self.commit({"cart.py": CART, "tests/test_cart.py": TESTS.replace("== 7", "== 10")})
+        for place in (str(self.repo / "lib"), "lib", os.pathsep + str(self.repo / "lib")):
+            with self.subTest(place):
+                self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1, PYTHONPATH=place)
+
+    def test_a_test_that_fails_in_every_copy_shows_nothing(self) -> None:
+        rate = "from pathlib import Path\n\nfrom cart import total\n\n\ndef test_rate():\n    assert Path('.env').is_file() and total([5]) == 5\n"
+        self.commit({"tests/test_rate.py": rate, ".gitignore": BASE[".gitignore"] + ".env\n/tests/test_made.py\n"})
+        git(self.repo, "tag", "-f", "base")
+        write(self.repo, {".env": "RATE=1\n"})
+        change = {"cart.py": FIXED, "tests/test_more.py": self.NEW}
+        self.assertEqual(self.proof(change)[:2], ("1", "1"))  # The old test needs what Git ignores. The new one does not.
+        for files, count in (({"tests/helper.py": "RATE = 2\n"}, "1 of 1"), ({"tests/test_rate.py": rate.replace("== 5", "== 5.0")}, "1 of 2")):
+            self.commit(files)  # What the old test may use changed, or the test itself, and no copy can tell what that does.
+            self.assertIn(f"| New or edited tests that fail without this change | {count} |", self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1))
+            git(self.repo, "reset", "-q", "--hard", "HEAD~1")
+        git(self.repo, "reset", "-q", "--hard", "base")
+        self.commit({"cart.py": FIXED, "tests/test_more.py": rate.replace("test_rate", "test_new")})
+        _, values, text = self.run_action()
+        self.assertEqual((values["gate-verdict"], values["tests-edited"], values["tests-failing-before"]), ("PASS", "1", "unknown"), text)
+        # A test in a file that Git ignores is not a part of the change.
+        git(self.repo, "reset", "-q", "--hard", "base")
+        write(self.repo, {"tests/test_made.py": self.NEW.replace("test_both", "test_made")})
+        self.assertEqual(self.proof(change)[:2], ("1", "1"))
+
     def test_an_edited_test_counts_and_an_untouched_one_does_not(self) -> None:
         stronger = TESTS.replace("== 7\n", "== 7\n    assert total([9], coupon=9) == 0\n")
         self.assertEqual(self.proof({"cart.py": FIXED, "tests/test_cart.py": stronger})[:2], ("1", "1"))
@@ -374,6 +426,39 @@ class Shown(GateCase):
         self.assertIn("`test_cart::test_coupon` passes only with what this change edits in `tests/test_cart.py:5`", text)
         self.assertIn("- assert total([5, 5], coupon=3) == want\n+ assert total([5, 5], coupon=3)", text)
 
+    def test_a_test_that_a_runner_skips_after_a_failure_is_not_called_rewritten(self) -> None:
+        # vitest --bail=1 lists what stands behind the first failure as skipped.
+        self.commit({"cart.py": FIXED, "run_tests.py": RUNNER.replace('if name in getattr(module, "SKIP", ()):', 'if failed or name in getattr(module, "SKIP", ()):')})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "tests/test_cart.py": TESTS.replace("== 7", "== 10")})
+        text = self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
+        self.assertIn("| Tests of the base that pass only as rewritten here | 1 |", text)
+        self.assertNotIn("test_label", text)
+
+    def test_packages_of_a_part_of_the_project_reach_each_copy(self) -> None:
+        if os.name == "nt":
+            self.skipTest("links need an account that may make them")
+        web = "from pathlib import Path\n\n\ndef test_web():\n    assert Path('web/node_modules/left/index.js').is_file()\n"
+        self.commit({"cart.py": FIXED, "tests/test_web.py": web, "web/app.js": "", ".gitignore": BASE[".gitignore"] + "node_modules\n"})
+        git(self.repo, "tag", "-f", "base")
+        write(self.repo, {"web/node_modules/left/index.js": "", "web/node_modules/left/node_modules/right/index.js": "", "gone/node_modules/a.js": ""})
+        self.commit({"cart.py": CART, "tests/test_cart.py": TESTS.replace("== 7", "== 10")})
+        text = self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
+        self.assertNotIn("test_web", text)
+        self.assertTrue((self.repo / "web" / "node_modules" / "left" / "index.js").is_file())
+
+    def test_a_stored_picture_is_named_and_not_printed(self) -> None:
+        test = "from pathlib import Path\n\nfrom cart import label\n\n\ndef test_look():\n    assert Path('tests/look.png').read_bytes() == b'\\x89PNG\\0' + label(2).encode()\n"
+        picture = self.repo / "tests" / "look.png"
+        picture.write_bytes(b"\x89PNG\x002 items")
+        self.commit({"tests/test_cart.py": test})
+        git(self.repo, "tag", "-f", "base")
+        picture.write_bytes(b"\x89PNG\x002")
+        self.commit({"cart.py": CART.replace("{n} items", "{n}")})
+        text = self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
+        self.assertIn("`test_cart::test_look` passes only with what this change edits in `tests/look.png`", text)
+        self.assertNotIn("PNG2", text)
+
     def test_a_removed_and_a_skipped_test_are_told_apart(self) -> None:
         self.commit({"tests/test_cart.py": TESTS.replace("def test_coupon", "def not_a_coupon")})
         self.assertIn("`test_cart::test_coupon` was removed in `tests/test_cart.py:8`", self.expect("HOLD", "BASE_FAILURE_HIDDEN", 1))
@@ -403,7 +488,7 @@ class Shown(GateCase):
         edits.append(Edit("2 unchanged test(s) of y.py", "unable to load", names=("y::test_a", "y::test_b")))
         changed = tuple(name for edit in edits for name in edit.names)
         text = format_gate_markdown(GateResult("REVIEW", ("BASE_EXPECTATION_CHANGED",), changed=changed, edits=tuple(edits)), "report", str)
-        self.assertIn("2 more unchanged test(s) do not load on the new code until this change edits", text)
+        self.assertIn("2 more unchanged test(s) do not run on the new code until this change edits", text)
         self.assertNotIn("Rewritten:", text)
 
     def test_source_cannot_leave_its_block(self) -> None:
@@ -528,7 +613,7 @@ class Shown(GateCase):
         self.commit({"cart.py": FIXED.replace("def label", "def name"), "tests/test_two.py": old.replace("label", "name")})
         text = self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
         self.assertIn("`test_two::test_b` was rewritten in `tests/test_two.py:9`", text)
-        self.assertIn("`1 unchanged test(s) of tests/test_two.py` do not load on the new code", text)
+        self.assertIn("`1 unchanged test(s) of tests/test_two.py` do not run on the new code", text)
         self.assertIn("| New or edited tests that fail without this change | 1 of 1 |", text)
         self.assertNotIn("test_two::test_a", text)
 
@@ -616,6 +701,23 @@ class Policy(GateCase):
         text = self.expect("REVIEW", "BASE_NOT_COMPARED", 1)
         self.assertIn("the tests of the base left no report on the new code", text)
 
+    def test_a_command_that_finds_no_test_in_a_copy_is_not_a_pass(self) -> None:
+        # jest --changedSince asks Git which tests to run, and a copy has no Git.
+        runner = RUNNER.replace('.glob("test_*.py")', '.glob("test_*.py" if (root / ".git").exists() else " ")')
+        self.commit({"run_tests.py": runner, "cart.py": FIXED})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "tests/test_cart.py": TESTS.replace("== 7", "== 10")})
+        text = self.expect("REVIEW", "BASE_NOT_COMPARED", 1)
+        self.assertIn("the command finds no test in a clean copy, as with jest --changedSince", text)
+
+    def test_a_command_that_finds_its_first_test_through_the_change_passes(self) -> None:
+        # The copies of the base hold no test for this command, and a copy of the change does.
+        runner = RUNNER.replace('.glob("test_*.py")', '.glob("test_new.py")')
+        self.commit({"run_tests.py": runner})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": FIXED, "tests/test_new.py": TESTS})
+        self.expect("PASS", "BASE_HAS_NO_TESTS", 0)
+
     def test_what_stopped_the_tests_of_the_base_is_told(self) -> None:
         key = "AKIA" + "Q3EGXY7ZL2MN4PRS"
         starter = "import rates\n" + RUNNER
@@ -635,11 +737,25 @@ class Policy(GateCase):
         self.assertEqual((code, (self.repo / "report.xml").read_text(encoding="utf-8")), (1, "<testsuite/>"))
         self.assertIn("matches a file that git tracks", text)
 
-    def test_a_file_that_does_not_import_on_the_base_says_nothing(self) -> None:
-        self.commit({"tests/test_extra.py": "import module_that_git_does_not_hold\n"})
+    def test_a_file_that_starts_in_no_copy_says_nothing_while_the_change_leaves_it_alone(self) -> None:
+        # It needs something that only the checkout holds.
+        extra = "import sys\n\nsys.path.insert(0, 'build')\nimport generated\n\n\ndef test_extra():\n    assert generated\n"
+        self.commit({"cart.py": FIXED, "tests/test_extra.py": extra, ".gitignore": BASE[".gitignore"] + "/build/\n"})
         git(self.repo, "tag", "-f", "base")
-        self.commit({"cart.py": FIXED, "tests/test_extra.py": None})
+        write(self.repo, {"build/generated.py": ""})
+        self.commit({"tests/test_new.py": "def test_new():\n    assert True\n"})
         self.expect("PASS", "", 0)
+        self.commit({"tests/conftest.py": "import cart\n"})  # It can use this.
+        self.expect("REVIEW", "BASE_NOT_COMPARED", 1)
+
+    def test_an_edited_file_that_starts_on_neither_code_is_not_a_pass(self) -> None:
+        # The change drops a package that is no longer installed, and rewrites the test that imported it.
+        coupon = "import gone\n\nfrom cart import total\n\n\ndef test_coupon():\n    assert total([5, 5], coupon=3) == 7\n"
+        self.commit({"cart.py": FIXED, "tests/test_a.py": coupon, "tests/test_cart.py": TESTS.replace("coupon=3) == 7", "coupon=0) == 10")})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "tests/test_a.py": coupon.removeprefix("import gone\n\n").replace("== 7", "== 10")})
+        text = self.expect("REVIEW", "BASE_NOT_COMPARED", 1)
+        self.assertIn("1 test(s) or test file(s) of the base start on neither code", text)
 
 
 class Reports(unittest.TestCase):
@@ -667,6 +783,17 @@ class Reports(unittest.TestCase):
                 json.loads(target.read_text(encoding="utf-8")),
                 {"scripts": {"test": "vitest run"}, "dependencies": {"x": "1"}},
             )
+
+    def test_deno_keeps_its_imports_and_gets_the_old_test_settings(self) -> None:
+        with TemporaryDirectory() as temp:
+            old, new = {"test": {"include": ["src/"]}}, {"imports": {"a": "jsr:@a/a"}, "test": {"include": ["src/"], "exclude": ["src/a_test.ts"]}}
+            for folder, settings in (("base", old), ("tree", new), ("same", {**new, "test": old["test"]})):
+                write(Path(temp, folder), {"deno.json": json.dumps(settings)})
+            base, tree, same = (Path(temp, folder) for folder in ("base", "tree", "same"))
+            self.assertEqual({str(path) for path in _changed_judges(base, tree, Judges())}, {"deno.json"})
+            self.assertEqual(_changed_judges(base, same, Judges()), frozenset())
+            _pin_judges(base, tree, Judges())
+            self.assertEqual(json.loads((tree / "deno.json").read_text(encoding="utf-8")), {**old, "imports": new["imports"]})
 
     def test_a_report_path_cannot_leave_the_workspace(self) -> None:
         for pattern in ("/etc/x.xml", "../x.xml", "a\\b.xml", "**/*.py", "*"):
@@ -701,6 +828,7 @@ class Runners(unittest.TestCase):
             ("cross-env A=1 npx mocha", "", "mocha"), ("go test ./...", "", "go"), ("node --test", "", "node"),
             ("bun test", "vitest", "bun"), ("bun run test", "vitest", "vitest"), ("deno test -A", "", "deno"),
             ("npm test", "tsc --noEmit && vitest run", "vitest"), ("npm t", "NODE_ENV=test c8 mocha", "mocha"),
+            ("npm test", "mocha --reporter mochawesome --reporter-options reportDir=out,quiet=true", "mocha"),
             ("npm run unit", "", "jest"), ("pnpm test", "react-scripts test", "jest"), ("yarn test", "node --test test/*.js", "node"),
             ("python -m pytest", "vitest", ""), ("make test", "vitest", ""), ("npm run lint", "vitest", ""),
         ):
@@ -709,10 +837,29 @@ class Runners(unittest.TestCase):
     def test_a_script_that_would_lose_or_double_the_options_is_left_alone(self) -> None:
         for command, test in (
             ("npm test", "vitest run; echo done"), ("npm test", "vitest run | tee log"), ("npm run all", ""),
-            ("npx jest --json", ""), ("npm test", "vitest run --outputFile=x.json"), ("npm test", "node --test --test-reporter=dot"),
-            ("npm test", "vitest 'run"),
+            ("npx jest --json", ""), ("npm test", "vitest run --outputFile=x.json"), ("npm test", "mocha --reporter-option output=x.xml"),
+            ("npm test", "vitest 'run"), ("npx mocha --reporter-options output=x.xml", ""), ("npx mocha -O a=b,output=x.xml", ""),
+            ("npm test", "mocha --reporter mocha-junit-reporter --reporter-options=mochaFile=x.xml"),
+            ("npm test -- --reporter=junit --outputFile=x.xml", "vitest run"), ("npm test -- --json --outputFile=x.json", "jest"),
         ):
             self.assertEqual(self.runner(command, test), "", (command, test))
+
+    def test_a_script_that_starts_several_runners_gets_no_report(self) -> None:
+        # Each of them would write over the report of the one before it, so a failure there could stay unseen.
+        for test in (
+            "node --test a && node --test b", "npm run unit && jest e2e", "(npm run all; vitest run) && mocha", "playwright test && jest", "pytest -q && jest",
+            "tape a.js && npm run unit", "make test && mocha", "(jest a) && jest b",
+        ):
+            self.assertEqual(self.runner("npm test", test), "?", test)
+        with TemporaryDirectory() as temp:
+            write(Path(temp), {"package.json": json.dumps({"scripts": {"pretest": "node --test a", "test": "node --test b"}})})
+            self.assertEqual(_runner(["npm", "test"], Path(temp)), "?")
+            self.assertEqual(_reporting(["npm", "test"], Path(temp), Path("/t/head")), (["npm", "test"], {}))
+        for test, runner in (
+            ("npm run build && jest", "jest"), ("eslint test && tsc -p test && mocha", "mocha"), ("make test-deps && vitest run", "vitest"),
+            ("cypress verify && jest", "jest"), ("node scripts/test.js && node --test", "node"),
+        ):
+            self.assertEqual(self.runner("npm test", test), runner, test)
 
     def test_each_runner_is_asked_for_a_report_of_its_own_kind(self) -> None:
         with TemporaryDirectory() as temp:
@@ -721,13 +868,34 @@ class Runners(unittest.TestCase):
             flags = ["--run", "--reporter=default", "--reporter=json", f"--outputFile.json={target.with_suffix('.json')}"]
             for command, extra in (("npm test", ["--", *flags]), ("npm test -- a", flags), ("pnpm test", flags), ("npx vitest run", flags)):
                 self.assertEqual(_reporting(command.split(), root, target), ([*command.split(), *extra], {}), command)
+            # npm keeps an option without the two dashes for itself, so the runner still needs it.
+            for command, test, count in (("npm test --run", "vitest", 1), ("pnpm test --run", "vitest", 0), ("npm test -- --run", "vitest", 0)):
+                write(root, {"package.json": json.dumps({"scripts": {"test": test}})})
+                self.assertEqual(_reporting(command.split(), root, target)[0][len(command.split()):].count("--run"), count, command)
+            write(root, {"package.json": json.dumps({"scripts": {"test": "react-scripts test"}})})
+            command, _ = _reporting(["npm", "test", "--watchAll=false"], root, target)
+            self.assertEqual(command[2:6], ["--watchAll=false", "--", "--watch=false", "--watchAll=false"])
+            for command, test in (("npm test", "vitest --run"), ("npm test -- --run", "vitest"), ("npx vitest related --run a.js", "")):
+                write(root, {"package.json": json.dumps({"scripts": {"test": test}})})
+                found, _ = _reporting(command.split(), root, target)  # Vitest refuses an option that stands there twice.
+                self.assertEqual((f"{test} {' '.join(found)}".count("--run"), flags[1:]), (1, found[-3:]), command)
             # react-scripts looks for exactly this word before it turns the watch mode on.
             command, _ = _reporting(["npx", "react-scripts", "test"], root, target)
             self.assertEqual(command[3:], ["--watch=false", "--watchAll=false", "--json", f"--outputFile={target.with_suffix('.json')}"])
+            command, _ = _reporting(["npx", "mocha"], root, target)
+            self.assertEqual(command[2:], ["--reporter=xunit", f"--reporter-options=output={target.with_suffix('.xml')}"])  # Mocha 5 knows no other name.
             command, settings = _reporting(["go", "test", "./..."], root, target)
             self.assertEqual((command[-6:], settings), (["--go-report", str(target.with_suffix(".json")), "go", "test", "-json", "./..."], {}))
-            command, settings = _reporting(["node", "--test"], root, target)
-            self.assertEqual((command, settings["NODE_OPTIONS"].count("--test-reporter=")), (["node", "--test"], 2))
+            # Node.js wants one place for each reporter, those of the command included.
+            for options, added in (("", (2, 2)), (" --test-reporter=dot", (1, 2)), (" --test-reporter spec --test-reporter-destination a.txt", (1, 1))):
+                command, settings = _reporting(f"node --test{options}".split(), root, target)
+                counts = tuple(settings["NODE_OPTIONS"].count(f"--test-reporter{word}=") for word in ("", "-destination"))
+                self.assertEqual((" ".join(command), counts), (f"node --test{options}", added))
+            for inherited, count in (("--test-reporter=spec", 2), ("--test-reporter=spec --test-reporter-destination=stdout", 2), ("--no-warnings", 2)):
+                with mock.patch.dict(os.environ, NODE_OPTIONS=inherited):
+                    settings = _reporting(["node", "--test"], root, target)[1]["NODE_OPTIONS"].split()
+                self.assertEqual([sum(word.startswith(f"--test-reporter{more}=") for word in settings) for more in ("", "-destination")], [count, count], inherited)
+                self.assertEqual(settings[:2], ["--test-reporter=junit", f"--test-reporter-destination={target.as_posix()}.xml"])
             self.assertIn("--junitxml=", _reporting(["tox"], root, target)[1]["PYTEST_ADDOPTS"])
             command, _ = _reporting(["python", "-W", "error", "-m", "unittest", "discover", "-s", "tests"], root, target)
             self.assertEqual((command[:3], command[4:]), (["python", "-W", "error"], ["--unittest-report", str(target.with_suffix(".xml")), "discover", "-s", "tests"]))
@@ -758,6 +926,15 @@ class Runners(unittest.TestCase):
         ]
         data = "\n".join(map(json.dumps, events)).encode() + b"\nnot an event\n"
         self.assertEqual(parse_json(data, Path("/w")), {"m/a::TestA": "passed", "m/a::TestB/c": "skipped", "m/b::": "error"})
+
+    def test_go_prints_what_an_old_encoding_cannot_hold(self) -> None:
+        event = json.dumps({"Action": "output", "Package": "a", "Output": "1 \u2192 2\n"})
+        with TemporaryDirectory() as temp:
+            done = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "github_action" / "test_gate.py"), "--go-report", str(Path(temp, "out.json")), sys.executable, "-c", f"print({event!r})"],
+                capture_output=True, check=False, env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"},
+            )
+        self.assertEqual((done.returncode, done.stdout.decode("utf-8").strip()), (0, "1 \u2192 2"), done.stderr)
 
     def test_node_tells_its_tests_apart_by_suite_and_lets_a_todo_fail(self) -> None:
         data = (
@@ -840,6 +1017,8 @@ class Named(unittest.TestCase):
         longer = {"__snapshots__/a.test.js.snap": "exports[`card renders 1`] = `no`;\n"}
         self.assertEqual(self.pair(longer, {}, "a.test.js")[0].snapshot("a.test.js::renders"), ("", 0, []))
         self.assertEqual([before.differs(f"src/{name}.test.js::renders", after) for name in "ab"], [False, True])
+        node, _ = self.pair({"a.test.js.snapshot": "exports[`cart > prints 1`] = `\n7\n`;\n\nexports[`prints 1`] = `\n8\n`;\n"}, {}, "cart", "test")
+        self.assertEqual([node.snapshot(f"{owner}::prints")[1] for owner in ("cart", "test", "shop")], [1, 5, 0])
         ambr = "# serializer version: 1\n# name: One.test_it\n  1\n# ---\n# name: Two.test_it\n  2\n# ---\n"
         one, _ = self.pair({"__snapshots__/test_a.ambr": ambr}, {}, "test_a.One", "test_a.Two")
         self.assertEqual(one.snapshot("test_a.Two::test_it")[1], 5)
@@ -909,11 +1088,15 @@ class OwnedByTests(unittest.TestCase):
     def test_folders_and_names_that_belong_to_tests(self) -> None:
         for name in (
             "src/__snapshots__/a.test.ts.snap", "src/snapshots/a.snap", "src/__mocks__/fs.js", "pkg/testdata/want.txt",
+            "src/__image_snapshots__/a-1-snap.png", "src/__screenshots__/a.test.ts/a.png",
             "e2e/a.spec.ts-snapshots/a.png", "cypress/e2e/cart.cy.ts", "src/app.e2e-spec.ts", "Tests/CartTests/A.swift",
             "Shop.UnitTests/Cart.cs", "Shop.Tests/Cart.cs", "a/b.approved.txt", ".mocharc.json", "playwright.config.ts", "phpunit.xml.dist",
+            "src/add.test-d.ts", "src/add.spec-d.mts", "src/cart.test.js.snapshot", "src/__file_snapshots__/page-0", "src/setupTests.ts",
+            "transforms/__testfixtures__/call.output.js", "vitest.unit.config.ts", "jest.config.e2e.js", "playwright-ct.config.ts", "bunfig.toml",
+            "jest.preset.js", ".mocharc.unit.json", "src/test-utils.tsx", "src/testHelpers.ts", "src/setup-tests.js", "test_setup.mjs",
         ):
             self.assertTrue(_is_judge(PurePosixPath(name)), name)
-        for name in ("src/latest/a.py", "src/ab_test/a.py", "src/e2e/crypto.ts", "src/contest.ts", "golden/rates.py", "Attests/a.cs", "a.approved"):
+        for name in ("src/latest/a.py", "src/ab_test/a.py", "src/e2e/crypto.ts", "src/latest-d.ts", "src/setup.ts", "src/latest-utils.ts", "src/testing.ts", "src/jest-config.js", "src/contest.ts", "golden/rates.py", "Attests/a.cs", "a.approved"):
             self.assertFalse(_is_judge(PurePosixPath(name)), name)
 
     def test_an_old_test_inside_a_code_file_is_shown_and_a_new_one_is_not(self) -> None:
@@ -923,7 +1106,8 @@ class OwnedByTests(unittest.TestCase):
         added = {
             "src/lib.rs": rust.replace("    }\n}\n", "    }\n    #[test]\n    fn b() {}\n}\n").replace("{ 7 }", "{ 8 - 1 }"),
             "src/a.ts": script.replace("7));\n", "7));\n  it('b', () => {});\n"),
-            "cart.py": python.replace("    7\n    ", "    7\n    >>> total() + 1\n    8\n    "),
+            # What stands right behind the examples is code.
+            "cart.py": python.replace("    7\n    ", "    7\n    >>> total() + 1\n    8\n    ").replace("return 7", "return 8 - 1"),
         }
         base = {"src/lib.rs": rust, "src/a.ts": script, "cart.py": python}
         with TemporaryDirectory() as temp:
@@ -961,12 +1145,14 @@ class NamesOfTheProject(unittest.TestCase):
     CODE = "def total(n):\n    return n\n"
     TEST = "from app import total\n\n\ndef test_total():\n    assert total(1) == 1\n"
 
-    def judges(self, files: dict[str, str], *ran: str, command: str = "python -m pytest", change: dict[str, str] | None = None) -> set[str]:
+    def judges(
+        self, files: dict[str, str], *ran: str, command: str = "python -m pytest", change: dict[str, str] | None = None, old: dict[str, str] | None = None,
+    ) -> set[str]:
         with TemporaryDirectory() as folder:
             base, tree = Path(folder, "base"), Path(folder, "tree")
             base.mkdir()
             tree.mkdir()
-            write(base, {"app.py": self.CODE, **files})
+            write(base, {"app.py": self.CODE, **files, **(old or {})})
             write(tree, {"app.py": self.CODE, **files, **(change or {})})
             return {str(path) for path in _test_files(base, tree, command.split(), ran)}
 
@@ -1009,6 +1195,10 @@ class NamesOfTheProject(unittest.TestCase):
         }
         ran = ("checks::test_total[1]", "cases.CartCases::test_it", "view.check.ts::it", "inline.ts::it", "../other.ts::it")
         self.assertEqual(self.judges(files, *ran), {"checks.py", "cases.py", "view.check.ts"})
+        # With settings in another folder, as in "pytest -c ci/pytest.ini", the report of pytest names no file.
+        del files["view.check.ts"]
+        self.assertEqual(self.judges(files, "::test_total[1]", ".CartCases::test_it"), {"checks.py", "cases.py"})
+        self.assertEqual(self.judges(files, "::total", "::checks.py"), set())
         # Linters and doctests report code files, and a file can hold code and its tests.
         # Nothing imports this one, so only what the report says about it counts.
         self.assertEqual(self.judges({"serve.py": self.CODE}, "serve::mypy", "serve.ruff::format", "serve::serve.total"), set())
@@ -1019,6 +1209,94 @@ class NamesOfTheProject(unittest.TestCase):
         self.assertEqual(self.judges({"vite.config.ts": build}), set())
         self.assertEqual(self.judges({"web/vite.config.ts": tests}), {"web/vite.config.ts"})
         self.assertEqual(self.judges({"vite.config.ts": build}, change={"vite.config.ts": tests}), {"vite.config.ts"})
+
+    def test_a_name_such_as_test_js_judges_when_the_file_holds_tests(self) -> None:
+        # node --test, Mocha and Bun run files with such names, and not every report says which file holds a test.
+        tests = {
+            "test.js": "const { test } = require('node:test')\n", "lib/cart-test.mjs": "import assert from 'node:assert/strict'\n",
+            "cart_spec.ts": "describe('cart', () => {})\n", "test-cart.js": "  it.only(\n    'adds', () => {})\n",
+            "tests.js": "const assert = require('assert')\nassert(1)\n", "lib/cart.specs.mjs": "import 'node:assert'\n",
+            "add_test.ts": "Deno.test({ name: 'adds', fn() {} })\n", "old/test.js": "var tape = require('tape')\ntape('adds', add)\n",
+        }
+        code = {
+            "src/commands/test.js": "function test (name) { return name }\ntest(name)\n", "latest.js": "const kind = 'tap'\n  /a/.test('a')\n",
+            "src/shop.mjs": "import { test } from 'node:test'\n\nexport const shop = () => 1\n\ntest('shop', () => {})\n",
+            "src/regex-test.js": "module.exports = {\n  test(value) { return true },\n}\n",
+            "lib/test.js": "const { deepStrictEqual } = require('assert')\n\nmodule.exports = Test\n",
+            "src/ab-test.ts": "import assert from 'node:assert'\n\nexport function pick (n: number) { assert(n) }\n",
+        }
+        self.assertEqual(self.judges({**tests, **code}, command="npm test"), set(tests))
+        self.assertEqual(self.judges(code, command="npm test", change=tests), set(tests))
+        # A change cannot turn code into a test, because the tests would then run on the old code.
+        self.assertEqual(self.judges(code, command="npm test", change={name: text + "test('a', () => {})\n" for name, text in code.items()}), set())
+
+    def test_a_script_with_tests_judges_under_any_name(self) -> None:
+        # As in "mocha checks/cart.js". Only Jest and Vitest tell which file holds a test.
+        tests = {"checks/cart.js": "const { add } = require('..')\n\ndescribe('cart', () => {\n  it('adds', () => {})\n})\n", "more.mjs": "import test from 'node:test'\n"}
+        self.assertEqual(self.judges(tests, "cart::adds", command="npm test"), set(tests))
+        self.assertEqual(self.judges({}, "cart::adds", command="npm test", change=tests), set(tests))
+        self.assertEqual(self.judges(tests, "checks/cart.js::cart > adds", command="npm test"), {"checks/cart.js"})
+        # No report tells a file that the change deletes.
+        gone = {"src/cart.check.ts": "it('adds', () => {})\n", "src/shop.ts": "export {}\n"}
+        self.assertEqual(self.judges(tests, "checks/cart.js::cart > adds", command="npm test", old=gone), {"checks/cart.js", "src/cart.check.ts"})
+
+    def test_code_that_looks_like_a_test_stays_with_the_change(self) -> None:
+        files = {
+            "src/ab-test.ts": "test('checkout', ['green', 'blue'])\n\nexport const variant = 1\n", "src/index.ts": "export { variant } from './ab-test'\n",
+            "lib/create-test.js": "module.exports = (name) => `\ndescribe('${name}', () => {})\n`\n", "lib/main.js": "const test = require('@/lib/create-test.js')\n",
+        }
+        shared = {"cart-test.js": "exports.cart = () => 1\n\nit('adds', () => {})\n", "order-test.js": "const { cart } = require('./cart-test')\n\nit('orders', () => {})\n"}
+        self.assertEqual(self.judges({**files, **shared}, command="npm test"), set(shared))
+
+    def test_a_helper_of_tests_that_code_loads_stays_with_the_change(self) -> None:
+        files = {
+            "src/test-utils.ts": "export const render = 1\n", "src/index.ts": "export * from './test-utils'\n",
+            "lib/testHelpers.js": "exports.cart = []\n", "lib/cart.test.js": "const { cart } = require('./testHelpers')\n",
+        }
+        with TemporaryDirectory() as folder:
+            write(Path(folder), files)
+            self.assertEqual({str(path) for path in _called_tests(Path(folder), Path(folder))}, {"src/test-utils.ts"})
+
+    def test_what_a_script_names_judges(self) -> None:
+        files = {
+            "package.json": json.dumps({"scripts": {"test": "tsc -p . && mocha --exit src/all.js", "unit": "vitest related src/cart.js"}}),
+            "src/all.js": "require('./a.test')\n", "src/cart.js": "exports.total = 1\n",
+        }
+        self.assertEqual(self.judges(files, command="npm test"), {"src/all.js"})
+        self.assertEqual(self.judges(files, command="npm run unit"), set())
+
+    def test_what_runs_before_the_tests_judges(self) -> None:
+        files = {
+            "vitest.config.ts": "export default { test: { setupFiles: ['./src/before.ts', 'dotenv/config'], globalSetup: './ci/global', alias: { '@': './src/cart.ts' } } }\n",
+            "web/package.json": json.dumps({"jest": {"setupFilesAfterEnv": ["<rootDir>/lib/matchers.js"], "roots": ["lib"]}, "main": "lib/index.js"}),
+            **dict.fromkeys(("src/before.ts", "src/cart.ts", "ci/global.mjs", "web/lib/matchers.js", "web/lib/index.js", "lib/matchers.js"), "export {}\n"),
+        }
+        self.assertEqual(self.judges(files, command="npm test"), {"src/before.ts", "ci/global.mjs", "web/lib/matchers.js"})
+
+    def test_a_file_behind_a_runner_does_not_judge(self) -> None:
+        for command, named in (
+            ("npx vitest related src/cart.js", set()), ("npx jest --findRelatedTests src/cart.js", set()), ("go test cart.go cart_test.go", set()),
+            ("poetry run python -m pytest -q -c x checks/a.py::test_it", {"checks/a.py", "pytest.py", "pytest/__main__.py", "src/pytest/__main__.py"}),
+            ("node --test checks.js", {"checks.js"}), ("bash ci/test.sh", {"ci/test.sh"}),
+        ):
+            self.assertEqual({str(path) for path in _named_files(command.split()) if path.suffix}, named, command)
+        with TemporaryDirectory() as folder:  # Behind pytest --doctest-modules, only what the file holds tells.
+            write(Path(folder), {"cart.py": '"""\n>>> 1\n1\n"""\n', "tests.py": '"""\n>>> 1\n1\n"""\n\n\ndef test_it():\n    pass\n', "README.rst": ">>> 1\n1\n"})
+            found = [_only_examples(PurePosixPath(name), Path(folder, "old"), Path(folder)) for name in ("cart.py", "tests.py", "README.rst")]
+            self.assertEqual(found, [True, False, False])
+
+    def test_settings_that_a_command_names_judge(self) -> None:
+        files = {
+            "package.json": json.dumps({"scripts": {"test": "tsc && jest --config ./ci/unit.json", "build": "webpack -c build.js"}}),
+            "Makefile": "test:\n\tpytest -q -c ci/all.ini tests\n",
+        }
+        self.assertEqual(self.judges(files, command="python -m pytest --config-file=ci/x.cfg"), {"ci/unit.json", "ci/all.ini", "ci/x.cfg"})
+        self.assertEqual(self.judges({}, command="npx jest --projects ci/unit.js"), {"ci/unit.js"})
+        self.assertEqual(self.judges({}, command="npx vitest run --workspace=ci/all.js"), {"ci/all.js"})
+
+    def test_a_page_of_text_with_examples_judges_when_pytest_ran_it(self) -> None:
+        files = {"docs/usage.rst": ">>> 1\n1\n", "docs/other.rst": ">>> 1\n1\n"}
+        self.assertEqual(self.judges(files, "docs.usage.rst::usage.rst"), {"docs/usage.rst"})
 
     def test_the_task_file_of_invoke_judges(self) -> None:
         self.assertIn("tasks.py", {str(path) for path in _named_files(["invoke", "test"])})
@@ -1043,6 +1321,37 @@ class OnDisk(GateCase):
         write(self.repo, {"tests/test_cart.py": TESTS.replace("def test_label", "def no_label"), "cart.py": FIXED.replace("{n} items", "{n}")})
         code, result, text = self.run_local()
         self.assertEqual((code, result["reasons"], result["no_longer_run"]), (2, ["BASE_TEST_GONE"], ["test_cart::test_label"]), text)
+
+    def test_the_answer_tells_where_the_command_ran(self) -> None:
+        write(self.repo, {"cart.py": FIXED, "docs/index.md": ""})
+        for folder, place in ((self.repo, ", compared with"), (self.repo / "docs", " in the root folder of the repository, compared with")):
+            done = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "github_action" / "test_gate.py"), "--report", "report.xml", "--format", "text", "--", sys.executable, "run_tests.py"],
+                cwd=folder, capture_output=True, text=True, encoding="utf-8", check=False, env={**os.environ, "PYTHONUTF8": "1"},
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"run_tests.py{place}", done.stdout)
+
+    def test_a_name_that_the_output_cannot_hold_does_not_stop_the_answer(self) -> None:
+        # On Windows, a pipe has an old encoding. The answer was right, and printing it ended with exit code 1.
+        write(self.repo, {"cart.py": FIXED, "tests/test_more.py": Proof.NEW.replace("test_both", "test_합계")})
+        for style in ("json", "text", "markdown"):
+            done = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "github_action" / "test_gate.py"), "--report", "report.xml", "--format", style, "--", sys.executable, "run_tests.py"],
+                cwd=self.repo, capture_output=True, check=False, env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"},
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            if style == "json":
+                self.assertEqual(json.loads(done.stdout.decode("ascii"))["fail_without_change"], ["test_more::test_합계"])
+
+    def test_a_file_that_nobody_may_read_is_no_verdict(self) -> None:
+        folder = os.getcwd()
+        self.addCleanup(os.chdir, folder)
+        os.chdir(self.repo)
+        with mock.patch("test_gate._state", side_effect=PermissionError(13, "Permission denied", "a.js")), redirect_stderr(io.StringIO()) as said:
+            code = gate_main(["--", sys.executable, "run_tests.py"])
+        os.chdir(folder)
+        self.assertEqual((code, said.getvalue().strip()), (3, "test gate: [Errno 13] Permission denied: 'a.js'. Nothing was checked."))
 
     def test_what_the_run_leaves_behind_is_no_change_of_the_project(self) -> None:
         write(self.repo, {".gitignore": "", "cart.py": FIXED})  # report.xml and __pycache__ show up as new files
@@ -1213,6 +1522,13 @@ class WithPytest(GateCase):
         self.commit({"pytest.ini": "[pytest]\naddopts = --deselect tests/test_cart.py::test_coupon\n"})
         self.expect_pytest("HOLD", "BASE_FAILURE_HIDDEN", 1)
 
+    def test_settings_that_stop_at_the_first_failure_do_not_add_to_the_count(self) -> None:
+        self.commit({"pytest.ini": "[pytest]\naddopts = -x\n", "cart.py": FIXED})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "tests/test_cart.py": TESTS.replace("== 7", "== 10")})
+        text = self.expect_pytest("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
+        self.assertIn("| Tests of the base that pass only as rewritten here | 1 |", text)
+
     def test_a_test_file_named_by_the_settings_is_replayed(self) -> None:
         shop = {"pytest.ini": "[pytest]\npython_files = tests.py test_*.py\n", "cart.py": FIXED, "shop/tests.py": TESTS.split("\n\n\ndef test_label")[0] + "\n"}
         self.commit({**shop, "tests/test_cart.py": "def test_other():\n    assert True\n"})
@@ -1221,6 +1537,83 @@ class WithPytest(GateCase):
         self.expect_pytest("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
         self.commit({"shop/tests.py": None})
         self.expect_pytest("HOLD", "BASE_TEST_GONE,BASE_TEST_NOT_RUN", 1)
+
+    def test_a_file_that_the_command_names_is_replayed(self) -> None:
+        checks = TESTS.split("\n\n\ndef test_label")[0] + "\n"
+        page = "Use it::\n\n    >>> from cart import total\n    >>> total([5, 5], coupon=3)\n    7\n"
+        # The report of the first names no file, and that of the second a page of text.
+        self.commit({"cart.py": FIXED, "checks/a.py": checks, "README.rst": page, "ci/pytest.ini": "[pytest]\n", "run_tests.py": None})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "checks/a.py": checks.replace("== 7", "== 10"), "README.rst": page.replace("7", "10")})
+        for words in ("-c ci/pytest.ini checks/a.py", "README.rst", "--doctest-glob=*.rst README.rst"):
+            with self.subTest(words):
+                python = Path(sys.executable).as_posix()
+                self.expect(
+                    "REVIEW", "BASE_EXPECTATION_CHANGED", 1, command=f'"{python}" -m pytest {words}', AO_TEST_REPORT="",
+                    PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONPATH=str(self.repo),
+                )
+
+    def test_a_file_that_does_not_import_hides_no_other_when_the_project_writes_the_report(self) -> None:
+        old = "from old import legacy\n\n\ndef test_legacy():\n    assert legacy(1) == 1\n"
+        self.commit({"cart.py": FIXED, "old.py": "def legacy(n):\n    return n\n", "tests/test_old.py": old, "pytest.ini": "[pytest]\naddopts = --junitxml=report.xml\n"})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"old.py": "def modern(n):\n    return n\n", "tests/test_old.py": old.replace("legacy", "modern")})
+        python = Path(sys.executable).as_posix()
+        self.expect("HOLD", "BASE_TEST_GONE", 1, command=f'"{python}" -m pytest -q -p no:cacheprovider', PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONPATH=str(self.repo))
+
+    def test_a_test_behind_the_first_failure_is_not_called_rewritten(self) -> None:
+        # With -x in the command, the copy stops at test_coupon. The one behind it did not change.
+        self.commit({"cart.py": FIXED})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "tests/test_cart.py": TESTS.replace("== 7", "== 10")})
+        python = Path(sys.executable).as_posix()
+        text = self.expect(
+            "REVIEW", "BASE_EXPECTATION_CHANGED", 1, command=f'"{python}" -m pytest -q -x -p no:cacheprovider', AO_TEST_REPORT="",
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONPATH=str(self.repo),
+        )
+        self.assertIn("| Tests of the base that pass only as rewritten here | 1 |", text)
+        self.assertNotIn("test_label", text)
+
+    def start_twice(self, joint: str) -> str:
+        """A script that starts pytest for each of two folders, as "make test" can do."""
+        self.commit({
+            "tests/test_cart.py": None, "unit/test_cart.py": TESTS, "e2e/test_shop.py": "from cart import label\n\n\ndef test_shop():\n    assert label(1) == '1 items'\n",
+            "check.py": "import subprocess, sys\n\n\ndef run(folder):\n    return subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', folder]).returncode\n\n\n"
+            f"sys.exit({joint})\n",
+        })
+        git(self.repo, "tag", "-f", "base")
+        return f'"{Path(sys.executable).as_posix()}" check.py'
+
+    def expect_twice(self, verdict: str, reasons: str, code: int, command: str) -> dict[str, str]:
+        found, values, text = self.run_action(command=command, AO_TEST_REPORT="", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONPATH=str(self.repo))
+        self.assertEqual((values.get("gate-verdict"), values.get("gate-reasons"), found), (verdict, reasons, code), text)
+        return values
+
+    def test_a_failure_in_the_first_of_two_runs_is_seen(self) -> None:
+        command = self.start_twice("run('unit') * 0 + run('e2e')")
+        self.expect_twice("FAIL", "REPORT_SHOWS_FAILURE", 1, command)
+        self.commit({"cart.py": FIXED})
+        self.assertEqual(self.expect_twice("PASS", "", 0, command)["tests-executed"], "4")
+
+    def test_a_test_in_the_first_of_two_runs_is_replayed(self) -> None:
+        self.commit({"cart.py": FIXED})
+        command = self.start_twice("run('unit') or run('e2e')")
+        self.commit({"cart.py": CART, "unit/test_cart.py": TESTS.replace("== 7", "== 10")})
+        self.expect_twice("REVIEW", "BASE_EXPECTATION_CHANGED", 1, command)
+        # The second run did not start on the copy, because the first one failed there. Its test did not change.
+        self.assertNotIn("test_shop", self.log)
+
+    def test_a_run_inside_a_test_is_not_one_of_the_project(self) -> None:
+        inner = (
+            "import pathlib, subprocess, sys\n\n\ndef test_it(tmp_path):\n    (tmp_path / 'test_in.py').write_text('def test_bad():\\n    assert 0\\n')\n"
+            "    assert subprocess.run([sys.executable, '-m', 'pytest', '-p', 'no:cacheprovider', str(tmp_path)]).returncode == 1\n"
+        )
+        self.commit({"cart.py": FIXED})
+        command = self.start_twice("run('e2e') or run('unit')")
+        self.commit({"e2e/test_inner.py": inner})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": FIXED + "\n"})
+        self.assertEqual(self.expect_twice("PASS", "", 0, command)["tests-executed"], "5")
 
     def test_an_edited_doctest_asks_for_review(self) -> None:
         def cart(answer: int, total: str) -> str:

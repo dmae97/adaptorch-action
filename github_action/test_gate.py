@@ -42,7 +42,7 @@ from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Se
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
-from functools import lru_cache
+from functools import lru_cache, partial
 from importlib.metadata import distributions
 from itertools import islice, zip_longest
 from pathlib import Path, PurePosixPath
@@ -65,19 +65,32 @@ MIN_PROOF_BYTES = 2 * 1024**3
 
 # A folder with such a name belongs to the tests, with the data, mocks and snapshots in it.
 _JUDGE_DIR = re.compile(
-    r"(?:[Tt]ests?|__tests__|specs?|testdata|test[-_]data|__(?:fixtures|mocks|snapshots)__"
+    r"(?:[Tt]ests?|__tests__|specs?|testdata|test[-_]data|__(?:(?:test)?fixtures|mocks|screenshots|(?:file_|image_)?snapshots)__"
     r"|.+-snapshots|.+\.(?:Unit|Integration|Functional)?Tests?)\Z"
 )
+_HELPER = r"(?:[Tt]est[-_.]?(?:[Uu]tils?|[Hh]elpers?|[Ss]etup)|[Ss]etup[-_.]?[Tt]ests?)\.[cm]?[jt]sx?"
 _JUDGE_NAME = re.compile(
-    r"(?:test_[^/]*\.py|[^/]*_test\.(?:py|go)|[^/]*\.(?:test|spec|cy|e2e|e2e-spec)\.[cm]?[jt]sx?"
-    r"|[^/]*\.(?:snap|ambr|golden)|[^/]*\.approved\.[^/]*"
+    r"(?:test_[^/]*\.py|[^/]*_test\.(?:py|go)|[^/]*\.(?:(?:test|spec)(?:-d)?|cy|e2e|e2e-spec)\.[cm]?[jt]sx?"
+    r"|[^/]*\.(?:snap|snapshot|ambr|golden)|[^/]*\.approved\.[^/]*"
+    rf"|{_HELPER}"
     r"|conftest\.py|\.?pytest\.(?:ini|toml)|tox\.ini|setup\.cfg|pyproject\.toml|noxfile\.py"
-    r"|(?:vitest|jest|playwright|cypress|karma|ava)\.(?:config|conf|setup|workspace)\.(?:[cm]?[jt]sx?|json)"
-    r"|\.mocharc\.(?:[cm]?js|jsonc?|ya?ml)|phpunit\.xml(?:\.dist)?|\.rspec"
+    r"|(?:vitest|jest|playwright|cypress|karma|ava)(?:[.-]\w+)*\.(?:config|conf|preset|setup|workspace)(?:[.-]\w+)*\.(?:[cm]?[jt]sx?|json)"
+    r"|\.mocharc(?:[.-]\w+)*\.(?:[cm]?js|jsonc?|ya?ml)|bunfig\.toml|cypress\.json|phpunit\.xml(?:\.dist)?|\.rspec"
     r"|(?:GNU)?[Mm]akefile|\.?justfile|Taskfile\.ya?ml"
     # Python loads these before the first test, so a new one could answer for pytest.
     r"|(?:sitecustomize|usercustomize|pytest|_pytest|pluggy)\.py)\Z"
 )
+# Other names that node --test, Mocha and Bun look for. Code can have them too, so what the file holds decides.
+_LOOSE_NAME = re.compile(r"(?:tests?-.*|(?:.*[-_.])?(?:tests?|specs?))\.[cm]?[jt]sx?\Z")
+_LOOSE_TEST = re.compile(
+    r"""\b(?:from|import|require)\b\s*\(?\s*["'](?:(?:node|bun):test|tape?)["']|\bDeno\.test\b"""
+    r"""|^\s*(?:describe|it|suite|test)(?:\.\w+)*\s*\(\s*["'`]""", re.MULTILINE
+)
+# A plain script of assertions is a test too. Code with assertions, such as lib/test.js of supertest, exports something.
+_ASSERTIONS = re.compile(r"""["'](?:node:)?assert(?:/strict)?["']""")
+_EXPORTS = re.compile(r"\bmodule\.exports\b|\bexports\.\w+\s*=|^\s*export\s+(?!\{\s*\})", re.MULTILINE)
+_LOADS = re.compile(r"""\b(?:from|import|require)\b\s*\(?\s*["']([^"'\n]+)["']""")
+_TESTS_BY_HAND = re.compile(r"^\s*(?:from|import)\s+(?:nose|pytest|unittest)\b", re.MULTILINE)
 _JUDGE_PACKAGES = frozenset({"pytest", "_pytest", "pluggy"})
 # A project can call its test files what it likes. These say so, and unittest has its own rule.
 _PYTEST_SETTINGS = frozenset(
@@ -87,8 +100,17 @@ _PYTHON_FILES = re.compile(r"\bpython_files\b[\"']?[ \t]*=[ \t]*(\[[^\]]*\]|[^\n
 _UNITTEST = frozenset({"django-admin", "manage.py", "unittest", "xmlrunner"})
 _TEST_NAME = re.compile(r"(?:test_.*|.*_test)\.py\Z")
 _TEST_FUNCTION = re.compile(r"^\s*(?:async\s+)?def\s+test", re.MULTILINE)
+_TEST_NAMES = re.compile(r"^\s*(?:async\s+)?def\s+(test\w*)", re.MULTILINE)
 _SCRIPT = re.compile(r"\.[cm]?[jt]sx?\Z")
 _VITE_TESTS = re.compile(r"\btest\s*:\s*[\w{(]")
+# Settings with a name of their own, as in "jest --config ci/unit.json", in the command or in a script that it runs.
+_OWN_SETTINGS = re.compile(
+    r"\b(?:ava|cypress|jest|mocha|playwright|pytest|vitest|(?:bun|deno)\s+test)\b[^\n;&|]*?\s(?:-c|--(?:config(?:-file)?|projects?|workspace))(?:\s+|=)[\"']?([\w./-]+)"
+)
+# What runs before the tests: a list of files, or one.
+_SETUP = re.compile(r"""\b(?:setupFiles(?:AfterEnv)?|global(?:Setup|Teardown))["']?\s*:\s*(\[[^\]]*\]|[^\n"'`]*["'`][^"'`\n]+["'`])""")
+_SETTINGS = re.compile(r"(?:(?:jest|playwright|vite|vitest)\.(?:config|workspace)\.(?:[cm]?[jt]s|json)|package\.json)\Z")
+_COMMANDS = re.compile(r"(?:(?:GNU)?[Mm]akefile|\.?justfile|Taskfile\.ya?ml|tox\.ini|noxfile\.py)\Z")
 # Files that hold data. A test may read one as its expected output, wherever it lies.
 _DATA = re.compile(r"\.(?:csv|html?|jsonl?|out|sql|svg|tsv|txt|xml|ya?ml)\Z")
 _CODE = re.compile(
@@ -100,23 +122,38 @@ _FLAGS = {
     "bun": ("--reporter=junit", "--reporter-outfile={xml}"),
     "deno": ("--junit-path={xml}",),
     "jest": ("--watch=false", "--watchAll=false", "--json", "--outputFile={json}"),
-    "mocha": ("--reporter=xunit", "--reporter-option=output={xml}"),
+    "mocha": ("--reporter=xunit", "--reporter-options=output={xml}"),
     "vitest": ("--run", "--reporter=default", "--reporter=json", "--outputFile.json={json}"),
+    # Vitest refuses an option that stands there twice.
+    "vitest --run": ("--reporter=default", "--reporter=json", "--outputFile.json={json}"),
+}
+# Node.js wants one place for each reporter. A script can name a reporter of its own, with a place or without.
+_NODE = {
+    "node": ("--test-reporter=spec", "--test-reporter-destination=stdout"),
+    "node --test-reporter": ("--test-reporter-destination=stdout",),
+    "node --test-reporter-destination": (),
 }
 # Tests that live inside a code file: a test module in Rust, and in-source tests of Vitest.
 _INSIDE = re.compile(r"^[ \t]*(?:#\[cfg\(test\)\]|if\s*\(\s*import\.meta\.vitest)", re.MULTILINE)
-_DOCTEST = re.compile(r"\w+(?:\.\w+)+\Z")
+_DOCTEST = re.compile(r"(?!.*\.(?:md|rst|txt)\Z)\w+(?:\.\w+)+\Z")
 # A test that its own source skips is skipped on every code, so nobody has to run the base for it.
 _ALWAYS_SKIPPED = re.compile(
     r"\b(?:it|test|describe|suite|mark|unittest)\.(?:skip|todo|ignore)\b|\bx(?:it|test)\b|\b(?:skip|todo): true\b"
 )
 MAX_NAMED_TESTS = 100
 # A command that sets its own report keeps it. Two such settings do not go together.
-_OWN_REPORT = re.compile(r"--(?:json|junit-path|outputFile|reporter-(?:option|outfile)|test-reporter)\b|-O\Z")
+_OWN_REPORT = re.compile(r"--(?:json|junit-path|outputFile|reporter-outfile)\b|(?:--reporter-options?=|-O=?)?(?:.*,)?(?:mochaFile|output)=")
 _MANAGERS = frozenset({"bun", "npm", "pnpm", "yarn"})
+# What else starts tests, with the word that it needs for that.
+_OTHER_RUNNERS = {
+    **dict.fromkeys(("ava", "cucumber-js", "jasmine", "nox", "pytest", "tap", "tape", "testcafe", "tox", "uvu", "wdio", "wtr"), ""),
+    **dict.fromkeys(("lerna", "make", "nx", "playwright", "turbo"), "test"), "cypress": "run", "karma": "start",
+}
 _LAUNCHERS = _MANAGERS | {"bunx", "c8", "cross-env", "dlx", "env", "exec", "npx", "nyc", "pnpx", "run", "x"}
-# What package.json says about running tests. The rest of the file belongs to the change.
-_JUDGE_KEYS = ("scripts", "jest", "vitest", "mocha", "ava", "tap", "nyc", "c8")
+# What these files say about running tests. The rest of them, such as the dependencies, belongs to the change.
+_PACKAGES = frozenset({"deno.json", "deno.jsonc", "package.json"})
+_JUDGE_KEYS = ("scripts", "jest", "vitest", "mocha", "ava", "tap", "nyc", "c8", "tasks", "test", "exclude")
+_SECONDS = re.compile(rb'<testsuite\b[^>]*\stime="([\d.]+)"')
 _UNSAFE_XML = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
 _RANK = {"passed": 0, "skipped": 1, "error": 2, "failed": 3}
@@ -154,7 +191,7 @@ class Edit:
     def title(self) -> str:
         """What happened, without a name that comes from source."""
         if self.what == "unable to load":
-            return "Tests of the base do not load on the new code"
+            return "Tests of the base do not run on the new code"
         if self.what == "rewritten around":
             return "A test of the base passes only with what this change edits here"
         return f"Test of the base was {self.what.partition(' to ')[0]}"
@@ -218,7 +255,11 @@ class Judges:
 
 def _named_files(argv: list[str]) -> frozenset[PurePosixPath]:
     """The scripts and modules of the project that the command itself names."""
-    named = {PurePosixPath(word) for word in argv[:4] if not word.startswith("-")}
+    names = [PurePosixPath(word).name.partition("@")[0] for word in argv]
+    # What stands behind these can be code, as in "vitest related src/cart.js" and "go test cart.go cart_test.go".
+    code = (at for at, name in enumerate(names[:4]) if name in {"jest", "vitest"} or names[at:at + 2] == ["go", "test"])
+    end = len(argv) if "pytest" in names else next(code, 4)
+    named = {PurePosixPath(word.partition("::")[0]) for word in argv[:end] if not word.startswith("-")}
     for flag, module in zip(argv, argv[1:]):
         if flag == "-m":
             path = PurePosixPath(*module.split("."))
@@ -230,9 +271,11 @@ def _named_files(argv: list[str]) -> frozenset[PurePosixPath]:
 
 def _text(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
+    # A picture has no lines to show. The names of virtual modules in a snapshot of Vite can hold a zero character too.
+    return "" if "\0" in text and "\ufffd" in text else text
 
 
 def _matches(name: PurePosixPath, pattern: str) -> bool:
@@ -263,13 +306,27 @@ def _test_files(base: Path, tree: Path, argv: list[str], ran: Iterable[str]) -> 
         name for name in modules
         if any(_matches(name, word) for word in patterns) and _TEST_FUNCTION.search(_text(base / name))
     }
-    seen, scripts = set(), set()
+    commands = [" ".join(argv), *_scripts(base).values(), *(_text(base / path) for path in files if _COMMANDS.match(path.name))]
+    seen, scripts = set(), {PurePosixPath(name) for command in commands for name in _OWN_SETTINGS.findall(command)}
+    scripts |= _named_files(_script(argv, base)[0]).intersection(files)  # as in "mocha src/all.js"
+    listed = {path.with_suffix("").as_posix(): path for path in files if _SCRIPT.search(path.name)}
+    for path in files if listed else ():
+        for match in _SETUP.finditer(_text(base / path)) if _SETTINGS.match(path.name) else ():
+            names = (path.parent / re.sub(r"\A(?:<rootDir>)?/", "", word) for word in re.findall(r"[\"'`]([^\"'`\n]+)[\"'`]", match[1]))
+            scripts |= {listed[name] for name in (_SCRIPT.sub("", name.as_posix()) for name in names) if name in listed}
     owners = {(owner, "" if _SCRIPT.search(owner) else _stem(title)) for owner, _, title in (test.partition("::") for test in ran)}
+    pages = {name.as_posix().replace("/", "."): name for name in files if name.suffix in {".md", ".rst", ".txt"}}
+    scripts |= {pages[owner] for owner, _ in owners if owner in pages}  # pytest runs the examples in a page of text.
+    # With settings in another folder, pytest 7 and later names no file.
+    nameless = {title for owner, title in owners if owner[:1] in {"", "."} and title.startswith("test")}
+    if nameless:
+        seen |= {path for path in modules if nameless.intersection(_TEST_NAMES.findall(_text(base / path)))}
     for owner, title in owners:
         if _SCRIPT.search(owner):  # Vitest names a test by its file. Some files hold code and tests.
             path = PurePosixPath(owner)
-            inside = not path.is_absolute() and ".." not in path.parts and (base / path).is_file()
-            if inside and "import.meta.vitest" not in _text(base / path):
+            inside = not path.is_absolute() and ".." not in path.parts
+            holder = next((root / path for root in (base, tree) if inside and (root / path).is_file()), None)
+            if holder and "import.meta.vitest" not in _text(holder):
                 scripts.add(path)
             continue
         parts = owner.split(".")[:32]  # pytest: folders, module and classes
@@ -279,8 +336,8 @@ def _test_files(base: Path, tree: Path, argv: list[str], ran: Iterable[str]) -> 
                 break
             if path in modules:
                 # A linter reports code files as if they held a test. They do not define it.
-                holder = rf"\bclass\s+{re.escape(parts[end])}\b" if end < len(parts) else rf"\bdef\s+{re.escape(title)}\s*\("
-                if re.search(holder, _text(base / path)):
+                defined = rf"\bclass\s+{re.escape(parts[end])}\b" if end < len(parts) else rf"\bdef\s+{re.escape(title)}\s*\("
+                if re.search(defined, _text(base / path)):
                     seen.add(path)
                 break
     declared, seen = ({name for name in names if not _is_judge(name)} for names in (declared, seen))
@@ -288,11 +345,39 @@ def _test_files(base: Path, tree: Path, argv: list[str], ran: Iterable[str]) -> 
         declared -= _imported(base, {name for name in modules - declared if not _is_judge(name)}, declared)
     if seen - declared:
         seen -= _imported(base, modules, seen - declared)
+    told = any(_SCRIPT.search(owner) for owner, _ in owners)
     for root in (base, tree):
-        # The settings of Vitest can be a part of those for the build.
-        settings = (name for name in _names(root, links=False) if name.rpartition("/")[2].startswith("vite.config."))
-        scripts |= {PurePosixPath(name) for name in settings if _VITE_TESTS.search(_text(root / name))}
+        doubtful = set()
+        for path in map(PurePosixPath, _names(root, links=False)):
+            if path.name.startswith("vite.config."):  # The settings of Vitest can be a part of those for the build.
+                scripts |= {path} if _VITE_TESTS.search(_text(root / path)) else set()
+            # The base decides about a file that it holds, so a change cannot turn its code into a test.
+            elif _SCRIPT.search(path.name) and (root is base or not (base / path).exists()):
+                called = bool(_LOOSE_NAME.match(path.name))
+                held = _text(root / path) if called or not told or not (tree / path).exists() else ""
+                # Under any other name it can be code with tests in it, which exports something.
+                own, calls = not _EXPORTS.search(held), _LOOSE_TEST.search(held)
+                if own and (calls or (called and _ASSERTIONS.search(held))):
+                    scripts.add(path)
+                elif called and calls:
+                    doubtful.add(path)
+        scripts |= doubtful - _required(root, doubtful)
     return frozenset(declared | seen | scripts)
+
+
+def _required(root: Path, wanted: set[PurePosixPath]) -> set[PurePosixPath]:
+    """Those of *wanted* that a script without the name of a test loads, as code does with require("./ab-test")."""
+    found: set[PurePosixPath] = set()
+    known = {_SCRIPT.sub("", path.as_posix()): path for path in wanted}
+    for name in map(PurePosixPath, _names(root, links=False) if wanted else ()):
+        if not _SCRIPT.search(name.name) or _LOOSE_NAME.match(name.name) or _is_judge(name):
+            continue
+        for word in _LOADS.findall(_text(root / name)):
+            # A path starts at the file, or behind a short name such as "@/" at the project or its src.
+            starts = [name.parent.as_posix()] if word.startswith(".") else [".", "src"]
+            paths = (os.path.normpath(f"{start}/{re.sub('^[@~#]?/', '', word)}").replace(os.sep, "/") for start in starts)
+            found |= {known[path] for path in map(partial(_SCRIPT.sub, ""), paths) if path in known}
+    return found
 
 
 def _imported(base: Path, importers: Iterable[PurePosixPath], wanted: set[PurePosixPath]) -> set[PurePosixPath]:
@@ -303,13 +388,9 @@ def _imported(base: Path, importers: Iterable[PurePosixPath], wanted: set[PurePo
         text = _text(base / name)
         if not wanted or not named.search(text):  # Most files do not have to be parsed.
             continue
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")  # Old code can hold odd escapes.
-                nodes = list(ast.walk(ast.parse(text)))
-        except (MemoryError, RecursionError, SyntaxError, ValueError):
+        if _TESTS_BY_HAND.search(text):  # A script such as run_all.py imports tests to run them.
             continue
-        for node in nodes:
+        for node in _syntax(text):
             if isinstance(node, ast.Import):
                 level, targets = 0, [alias.name.split(".") for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
@@ -326,20 +407,22 @@ def _imported(base: Path, importers: Iterable[PurePosixPath], wanted: set[PurePo
 
 
 def _called_tests(base: Path, tree: Path) -> frozenset[PurePosixPath]:
-    """Python code with the name of a test, such as a module test_client.py that the project imports.
+    """Code with the name of a test or of a helper of tests, such as a module test_client.py that the project imports.
 
     The base decides about each file that it holds, so a change cannot turn a test into code.
     """
     found: set[PurePosixPath] = set()
     for root in (base, tree):
-        files = {PurePosixPath(name) for name in _names(root) if name.endswith(".py")}
+        files = set(map(PurePosixPath, _names(root)))
         likely = {
             name for name in files
-            if _TEST_NAME.match(name.name) and not any(map(_JUDGE_DIR.match, name.parts[:-1]))
+            if (_TEST_NAME.match(name.name) or re.fullmatch(_HELPER, name.name)) and not any(map(_JUDGE_DIR.match, name.parts[:-1]))
             and (root is base or not (base / name).exists())
         }
-        if likely:
-            found |= _imported(root, {name for name in files if not _is_judge(name)}, likely)
+        modules = {name for name in likely if name.suffix == ".py"}
+        if modules:
+            found |= _imported(root, {name for name in files if name.suffix == ".py" and not _is_judge(name)}, modules)
+        found |= _required(root, likely - modules)
     return frozenset(found)
 
 
@@ -452,11 +535,34 @@ def _by_name(found: Iterable[tuple[str, str, str]], root: Path) -> dict[str, str
     return tests
 
 
-def _runner(words: list[str], tree: Path, script: bool = False) -> str:
-    """The test runner behind a command. Empty when nothing is known about it."""
+def _handed(argv: list[str]) -> list[str]:
+    """The words of a command that reach what it starts. npm keeps the options in front of "--" for itself."""
+    if not argv or PurePosixPath(argv[0]).name != "npm":
+        return argv
+    at = argv.index("--") if "--" in argv else len(argv)
+    return [*(word for word in argv[:at] if not word.startswith("-")), *argv[at + 1:]]
+
+
+def _script(argv: list[str], tree: Path) -> tuple[list[str], list[str]]:
+    """The last part of the script that a package manager runs, with the words handed to it, and the parts next to it."""
+    words = _handed(argv)
+    at = next((at for at, word in enumerate(words) if at and word not in {"run", "run-script"} and not word.startswith("-")), 0)
+    if not at or PurePosixPath(words[0]).name not in _MANAGERS:
+        return [], []
+    scripts, wanted = _scripts(tree), {"t": "test", "tst": "test"}.get(words[at], words[at])
+    # What follows the last && gets the options that a manager adds to a script.
+    *parts, last = scripts.get(wanted, "").split("&&")
+    parts += [part for lead in ("pre", "post") for part in scripts.get(lead + wanted, "").split("&&")]
+    try:
+        end = [] if re.search(r"[|;<>&]", last) else shlex.split(last)
+    except ValueError:
+        end = []
+    return [*end, *(word for word in words[at + 1:] if end and word != "--")], [one for part in parts for one in re.split(r"[|;&()]+", part)]
+
+
+def _started(words: list[str]) -> tuple[str, list[str]]:
+    """The test runner that a command starts, with what is handed to it. A question mark stands for one without a known report."""
     names = [PurePosixPath(word).name.partition("@")[0] for word in words]
-    if script and names[:1] == ["npm"]:  # npm would keep the options for itself.
-        return ""
     for at, name in enumerate(names):
         test = names[at + 1:at + 2] == ["test"]
         found = {"go": "go", "react-scripts": "jest", "bun": "bun", "deno": "deno"}.get(name, "") if test else ""
@@ -464,19 +570,44 @@ def _runner(words: list[str], tree: Path, script: bool = False) -> str:
             found = name
         elif name in {"node", "tsx"} and "--test" in words[at:]:
             found = "node"
+        elif _OTHER_RUNNERS.get(name, "?") in {"", *names[at + 1:]} or (name.startswith("python") and {"pytest", "unittest"}.intersection(names[at:])):
+            found = "?"
         if found:
-            return "" if any(map(_OWN_REPORT.match, words[at:])) else found
+            return found, words[at + 1:]
         if name not in _LAUNCHERS and not words[at].startswith("-") and "=" not in words[at]:
             break
-    if script or not _MANAGERS.intersection(names[:1]):
-        return ""
-    wanted = next((name for name in names[1:] if name not in {"run", "run-script"} and not name.startswith("-")), "")
-    # What follows the last && gets the options that a manager adds to a script.
-    last = _scripts(tree).get({"t": "test", "tst": "test"}.get(wanted, wanted), "").rpartition("&&")[2]
+    return "", []
+
+
+def _runs_tests(part: str, tree: Path, depth: int = 3) -> bool:
+    """Whether a part of a script starts a test runner, also behind the name of another script."""
     try:
-        return "" if re.search(r"[|;<>&]", last) else _runner(shlex.split(last), tree, script=True)
+        words = shlex.split(part)
     except ValueError:
+        return False
+    if not words or _started(words)[0]:
+        return bool(words)
+    end, others = _script(words, tree) if depth else ([], [])
+    return any(_runs_tests(one, tree, depth - 1) for one in [shlex.join(end), *others])
+
+
+def _runner(argv: list[str], tree: Path) -> str:
+    """The test runner behind a command. Empty when nothing is known about it, "?" when it is one of several."""
+    found, words = _started(argv)
+    if not found:
+        end, others = _script(argv, tree)
+        if any(_runs_tests(part, tree) for part in others):  # The report would show only the tests of the last one.
+            return "?"
+        found, words = _started(end)
+        if end and PurePosixPath(end[0]).name == "npm":  # It would keep the options for itself.
+            return ""
+    if found == "?" or any(map(_OWN_REPORT.match, words)):
         return ""
+    given = {word.partition("=")[0] for word in [*words, *(os.environ.get("NODE_OPTIONS", "").split() if found == "node" else ())]}
+    for option in ("--run", "--test-reporter-destination", "--test-reporter"):  # The gate then adds less.
+        if option in given and f"{found} {option}" in _FLAGS.keys() | _NODE.keys():
+            return f"{found} {option}"
+    return found
 
 
 def _scripts(tree: Path) -> dict[str, str]:
@@ -492,6 +623,8 @@ def _reporting(argv: list[str], tree: Path, target: Path) -> tuple[list[str], di
     xml, data = target.with_suffix(".xml"), target.with_suffix(".json")
     names = [PurePosixPath(word).name for word in argv]
     runner = _runner(argv, tree)
+    if runner == "?":
+        return argv, {}
     if runner == "go" and "go" in names:
         at = names.index("go") + 2
         wrapper = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--go-report", str(data)]
@@ -499,20 +632,20 @@ def _reporting(argv: list[str], tree: Path, target: Path) -> tuple[list[str], di
     if ("-m", "unittest") in zip(argv, argv[1:]):
         at = argv.index("unittest")
         return [*argv[:at - 1], str(Path(__file__).resolve()), "--unittest-report", str(xml), *argv[at + 1:]], {}
-    if runner == "node":  # Options behind the name of a file would go to that file.
-        ways = ("--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit")
+    if runner in _NODE:  # Options behind the name of a file would go to that file.
         place = f"--test-reporter-destination={xml.as_posix()}"
-        options = [os.environ.get("NODE_OPTIONS", ""), *ways, f'"{place}"' if " " in place else place]
+        options = ["--test-reporter=junit", f'"{place}"' if " " in place else place, os.environ.get("NODE_OPTIONS", ""), *_NODE[runner]]
         return argv, {"NODE_OPTIONS": " ".join(filter(None, options))}
     if runner in _FLAGS:
-        dashes = ["--"] if names[0] == "npm" and "--" not in argv else []
-        return [*argv, *dashes, *(flag.format(xml=xml, json=data) for flag in _FLAGS[runner])], {}
+        dashes, given = ["--"] if names[0] == "npm" and "--" not in argv else [], _handed(argv)
+        return [*argv, *dashes, *(flag.format(xml=xml, json=data) for flag in _FLAGS[runner] if flag not in given)], {}
     inherited = os.environ.get("PYTEST_ADDOPTS", "")
     return argv, {"PYTEST_ADDOPTS": f"{inherited} --junitxml={_quoted(xml)}".strip()}
 
 
 def _go_report(target: str, argv: list[str]) -> int:
     """Run go test -json, keep its events and print what go test alone would print."""
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
     held: dict[tuple[object, object], list[str]] = {}
     with open(target, "wb") as file, subprocess.Popen(argv, stdout=subprocess.PIPE) as process:
         for line in process.stdout or ():
@@ -589,15 +722,59 @@ def _unittest_report(target: str, args: list[str]) -> None:
         ET.ElementTree(suite).write(target)
 
 
+class _Earlier:
+    """What pytest wrote before another pytest of the same command wrote over it, as when "make test" starts it twice."""
+
+    def __init__(self, path: Path, root: Path):
+        self._path, self._root = path, root
+        self._runs: list[tuple[float, float, dict[str, str]]] = []  # start, end and tests
+        self._seen, self._stop = 0, threading.Event()
+        self._thread = threading.Thread(target=self._watch, daemon=True)
+        self._thread.start()
+
+    def _watch(self) -> None:
+        while not self._stop.wait(0.05) and self._path.parent.is_dir():
+            self._look()
+
+    def _look(self) -> None:
+        try:
+            written = self._path.stat().st_mtime_ns
+            data = self._path.read_bytes() if written != self._seen else b""
+        except OSError:
+            return
+        seconds, tests = _SECONDS.search(data[:2000]), parse_junit(data, self._root) if data else None
+        if seconds and tests is not None:  # None is a report that is not complete yet.
+            self._seen = written
+            self._runs.append((written / 1e9 - float(seconds[1]), written / 1e9, tests))
+
+    def end(self) -> dict[str, str]:
+        """The tests of the runs that ended before the next one began. One inside another run belongs to a test there."""
+        self._stop.set()
+        self._thread.join()
+        self._look()
+        found: list[dict[str, str]] = []
+        begun = float("inf")
+        for start, end, tests in reversed(self._runs):
+            if end <= begun:
+                found, begun = [tests, *found], start
+        return {name: outcome for tests in found for name, outcome in tests.items()}
+
+
 @dataclass(frozen=True)
 class Report:
     """Where a run leaves its report: a path of the caller's, or one that the gate asks for."""
 
     pattern: str
     injected: Path  # without a suffix, because the runner decides on XML or JSON
+    earlier: list[_Earlier] = field(default_factory=list)
 
     def command(self, argv: list[str], tree: Path) -> tuple[list[str], dict[str, str]]:
-        return (argv, {}) if self.pattern else _reporting(argv, tree, self.injected)
+        if self.pattern:
+            return argv, {}
+        command, settings = _reporting(argv, tree, self.injected)
+        if "PYTEST_ADDOPTS" in settings:
+            self.earlier.append(_Earlier(self.injected.with_suffix(".xml"), tree))
+        return command, settings
 
     def clear(self, root: Path) -> None:
         # A report of an earlier run must never count as one of this run.
@@ -614,6 +791,11 @@ class Report:
         return bool(names) and bool(_git(root, "ls-files", "-z", "--", *names))
 
     def read(self, root: Path) -> dict[str, str] | None:
+        before = {name: outcome for run in self.earlier for name, outcome in run.end().items()}
+        merged = self._last(root)
+        return None if merged is None else {**before, **merged}
+
+    def _last(self, root: Path) -> dict[str, str] | None:
         merged: dict[str, str] | None = None
         for path in self._paths(root):
             try:
@@ -674,6 +856,7 @@ class Gate:
         self._report = Report(check_pattern(pattern), temp / "head")
         self._runs = 1
         self._ended_well = True
+        self._clean: dict[str, str] | None = None
         self._said = ""  # why the last run left no report, in its own words
         self._started = time.monotonic()
         self._first_seconds = 0.0
@@ -713,6 +896,7 @@ class Gate:
         verdict = "HOLD" if codes else "PASS"
         codes += ["BASE_EXPECTATION_CHANGED"] if replay.changed else []
         codes += ["IN_FILE_TEST_CHANGED"] if replay.inside else []
+        codes += ["BASE_NOT_COMPARED"] if replay.blind else []
         if codes and verdict == "PASS":
             verdict = "REVIEW"
         if replay.unrun:
@@ -724,25 +908,30 @@ class Gate:
             gone=tuple(sorted(replay.gone)), changed=tuple(sorted(replay.changed)),
             hidden_failures=tuple(sorted(replay.hidden)), silenced=tuple(sorted(replay.silenced)), unrun=len(replay.unrun),
             flaky=len(replay.flaky), new_skipped=tuple(sorted(replay.new_skipped)), waiver=waiver,
+            replay_note=f"{replay.blind} test(s) or test file(s) of the base start on neither code, as when they need a package that is gone "
+            "or a file that Git ignores, and this change edits what they use" if replay.blind else "",
             edited=replay.edited, edits=(*replay.edits, *replay.inside),
             proven=None if replay.proven is None else tuple(sorted(replay.proven)), proof_note=replay.proof_note,
         )
+
+    def _copy(self, tree: Path) -> None:
+        """The change as it is, in a folder of its own."""
+        if self._on_disk:
+            _copy_disk(self._workspace, tree)
+        else:
+            _export(self._workspace, "HEAD", tree)
+        _drop_caches(tree)
 
     def _replay(self, head: Mapping[str, str], base_sha: str) -> Replay:
         """Run the tests of the base on the new code, and on the base only when one does not pass."""
         base_tree, tree, old_tree = (self._temp / name for name in ("base", "pinned", "old"))
         _export(self._workspace, base_sha, base_tree)
-        if self._on_disk:
-            _copy_disk(self._workspace, tree)
-        else:
-            _export(self._workspace, "HEAD", tree)
-        for copy in (base_tree, tree):
-            _drop_caches(copy)
-        judges = Judges(
-            _named_files(self._argv) | _test_files(base_tree, tree, self._argv, head), _called_tests(base_tree, tree)
-        )
-        judges = replace(judges, named=judges.named | _data_files(base_tree, tree, judges))
+        _drop_caches(base_tree)
+        self._copy(tree)
         doctests = any(_DOCTEST.match(name.partition("::")[2]) for name in head)
+        named = frozenset(path for path in _named_files(self._argv) if not (doctests and _only_examples(path, base_tree, tree)))
+        judges = Judges(named | _test_files(base_tree, tree, self._argv, head), _called_tests(base_tree, tree))
+        judges = replace(judges, named=judges.named | _data_files(base_tree, tree, judges))
         inside = _inside_edits(base_tree, tree, judges, doctests)
         touched = _changed_judges(base_tree, tree, judges)
         before, after = (_Tests(root, touched) for root in (base_tree, tree))
@@ -759,8 +948,9 @@ class Gate:
         pinned = self._run(tree, "pinned") if touched or self._loose(judges) else dict(head)
         if pinned is None:
             raise ReplayError("the tests of the base left no report on the new code", self._said)
-        broken = {name for name, outcome in pinned.items() if outcome in {"failed", "error"}}
         source = _Tests(base_tree, (path for path in map(PurePosixPath, _names(base_tree)) if path in judges))
+        pinned = _loaded(pinned, source)
+        broken = {name for name, outcome in pinned.items() if outcome in {"failed", "error"}}
         source.owners = self._reported(head, pinned)
         quiet = {
             name for name, outcome in pinned.items()
@@ -771,12 +961,20 @@ class Gate:
             found = self._run(base_tree, "base", only=set() if broken else quiet)
             if found is None or (broken and not found):
                 raise ReplayError("the base has no test run to compare with", self._said)
-            base = found
+            base = _loaded(found, source)
+        if head and not pinned and not base:  # Is there no test in the base, or does the command not work in a copy?
+            if not self._whole(loose):
+                raise ReplayError("the command finds no test in a clean copy, as with jest --changedSince, which needs the history", self._said)
         held = {name for name, outcome in base.items() if outcome == "passed"}
         # A test that cannot even start on a copy of the base says nothing about the change.
         failing = {name for name, outcome in base.items() if outcome == "failed"}
         if broken and not held and not failing:
             raise ReplayError("no test of the base runs in a clean copy")
+        # No copy can start these, as when they need a file that Git ignores. That matters when the change edits what they use.
+        dark = {name for name in broken if pinned[name] == "error" == base.get(name)}
+        shared = any(path.name == "conftest.py" or not (before.holds_tests(path) or after.holds_tests(path)) for path in touched)
+        edited = {name for path in touched for name in (path.as_posix(), *_dotted(path.as_posix()))}
+        blind = {name for name in dark if shared or edited.intersection(name.split("::"))}
         good = {name for name, outcome in pinned.items() if outcome == "passed"}
         lost, flaky = held - good, set()
         if lost:  # A second look before anything is held against the author.
@@ -788,7 +986,21 @@ class Gate:
             lost -= flaky
         still = failing - good
         now = {name for name, outcome in head.items() if outcome == "passed"}
+        # make, --bail and -failfast stop at the first failure. A test with the same source that they did not get to says nothing.
+        # Vitest lists it as skipped.
+        owners = {outcome: {name.partition("::")[0] or name[2:] for name in broken if pinned[name] == outcome} for outcome in ("error", "failed")}
+        missed = {
+            name for name in lost & now
+            if pinned.get(name, "skipped") == "skipped" and not before.differs(name, after)
+            and (owners["error"] - owners["failed"]).isdisjoint(_owners(name.partition("::")[0]))
+        }
+        lost -= missed if lost - missed else set()
         new = now - pinned.keys() - base.keys()
+        places = {part for name in dark for part in name.split("::") if part}
+        for name in sorted(new) if places else ():
+            path, _, lines = source.find(name)
+            if path and not places.isdisjoint({path, *_dotted(path)}) and after.find(name)[2] in ([], lines):
+                new.discard(name)  # Its file starts in no copy, but the test is an old one.
         # A whole file that skips is one entry, with the name of the file as its title.
         mute = {name[2:] for name in quiet if name.startswith("::")}
         silenced = {
@@ -799,11 +1011,25 @@ class Gate:
         before.owners = after.owners = self._reported(head, pinned, base)
         before.twin, after.twin = after, before
         moved = _renamed(gone | hidden, new, before, after) if new else {}
-        gone, hidden, changed = gone - moved.keys(), hidden - moved.keys(), changed | moved.keys()
+        gone, hidden = gone - moved.keys(), hidden - moved.keys()
+        near: dict[tuple[object, ...], tuple[str, int, list[str]]] = {}
+        # The change edits nothing that these use. So the copy lacks something, such as .env, or a test file helps another one.
+        alone = set() if shared else {
+            name for name in changed
+            if not before.differs(name, after) and not _surroundings(before, after, before.find(name)[:2], after.find(name)[:2], near)[2]
+        }
+        alone = {name for name in alone if self._whole(loose).get(name) in {"error", "failed"}}
+        changed = (changed - alone) | moved.keys()
         renamed = {_stem(name) for name in head.keys() - pinned.keys()}
         known = {_stem(name) for name in pinned.keys() | base.keys()}
         edited = new | {name for name in now - new if before.differs(name, after)}
         proven, proof_note = self._proven(edited, old_tree) if edited and self._prove else (None if edited else set(), "")
+        if proven and (alone or dark or proven & still or not all(after.find(name)[0] for name in proven)):
+            # Does a test fail without the change, or in every copy? One in a file that Git ignores is not a part of the change.
+            clean = self._whole(loose)
+            edited = {name for name in edited if name in clean or after.find(name)[0]}
+            proven = {name for name in proven if clean.get(name) == "passed"} or (None if edited else set())
+            proof_note = "" if proven or not edited else "they fail in every copy of the project, as when they need a file that Git ignores"
         return Replay(
             gone=gone, hidden=hidden, silenced=silenced, changed=changed, flaky=flaky,
             unrun={
@@ -813,6 +1039,7 @@ class Gate:
             new_skipped={
                 name for name, outcome in head.items() if outcome == "skipped" and _stem(name) not in known
             },
+            blind=len(blind),
             empty=not pinned and not base,
             inside=inside,
             edited=len(edited),
@@ -820,6 +1047,14 @@ class Gate:
             proof_note=proof_note,
             edits=_edits(gone | hidden | silenced | changed, moved, head, pinned, before, after),
         )
+
+    def _whole(self, loose: tuple[list[str], set[str], list[str]]) -> dict[str, str]:
+        """A run of the change itself in a clean copy. It tells a change from what a copy lacks."""
+        if self._clean is None:
+            self._copy(tree := self._temp / "clean")
+            _carry(self._workspace, tree, *loose)
+            self._clean = self._run(tree, "clean") or {}
+        return self._clean
 
     def _reported(self, *runs: Iterable[str]) -> set[str]:
         """Whose tests the runs reported. Empty when the project wrote the report, because then nobody knows its names."""
@@ -859,6 +1094,17 @@ class Gate:
             or (name not in old and not self._ended_well and name.partition("::")[0] not in owners)
         }, ""
 
+    def _in_copy(self, tree: Path, path: str) -> str:
+        """An entry of PYTHONPATH for a copy. The copy holds the code of the project, but no packages installed next to it."""
+        real, project = (self._workspace / path).resolve(), self._workspace.resolve()
+        if not path or not real.is_relative_to(project):
+            return path
+        place, new = str(real.relative_to(project)), ["-o", "--exclude-standard"] if self._on_disk else []
+        held = _git(self._workspace, "ls-files", "-c", *new, "-z", "--", place).split(b"\0")
+        if real.exists() and not any(name.endswith(b".py") for name in held):
+            return str(real)
+        return str(tree / place) if os.path.isabs(path) else path
+
     def _run(
         self, tree: Path, label: str, *, limit: int = 0, bounded: bool = False, only: Iterable[str] = ()
     ) -> dict[str, str] | None:
@@ -866,14 +1112,15 @@ class Gate:
         report.clear(tree)
         argv, settings = report.command(self._argv, tree)
         environment = {**self._environment, **settings}
-        if "PYTEST_ADDOPTS" in settings:
-            # One file that does not import must not hide what the others say.
-            environment["PYTEST_ADDOPTS"] += " --continue-on-collection-errors"
-            names = sorted({_stem(name.partition("::")[2]) for name in only})
-            if 0 < len(names) <= MAX_NAMED_TESTS and all(name.isidentifier() for name in names):
-                environment["PYTEST_ADDOPTS"] += f" -k '{' or '.join(names)}'"
-        paths = [str(tree / "src"), str(tree), environment.get("PYTHONPATH", "")]
-        environment["PYTHONPATH"] = os.pathsep.join(path for path in paths if path)
+        # For pytest: one file that does not import, or one failure, must not hide what the others say.
+        options = f"{environment.get('PYTEST_ADDOPTS', '')} --continue-on-collection-errors --maxfail=0"
+        names = sorted({_stem(name.partition("::")[2]) for name in only})
+        if 0 < len(names) <= MAX_NAMED_TESTS and all(name.isidentifier() for name in names):
+            options += f" -k '{' or '.join(names)}'"
+        environment["PYTEST_ADDOPTS"] = options.strip()
+        given = environment.get("PYTHONPATH", "")
+        paths = [str(tree / "src"), str(tree), *(self._in_copy(tree, path) for path in (given.split(os.pathsep) if given else ()))]
+        environment["PYTHONPATH"] = os.pathsep.join(paths)
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         modules = self._workspace / "node_modules"
         if modules.is_dir() and not (tree / "node_modules").exists():
@@ -906,6 +1153,7 @@ class Replay:
     unrun: set[str]
     flaky: set[str]
     new_skipped: set[str]
+    blind: int  # test files that start with their old content on neither code
     empty: bool
     edited: int
     proven: set[str] | None
@@ -940,6 +1188,7 @@ _IN_CODE = re.compile(
 )
 _IN_LITERAL = re.compile(r"\\.|`|\$\{", re.DOTALL)
 _IN_RAW = re.compile("`")
+_STORED = (".ambr", ".snap", ".snapshot")
 _SNAPSHOT = re.compile(
     r"^exports\[`((?:\\.|[^`\\])+) \d+`\] = .*?`;$|^# name: ([^\n]+)\n.*?^# ---$", re.MULTILINE | re.DOTALL
 )
@@ -974,7 +1223,7 @@ class _Tests:
         self._modules: set[str] = set()
         self.all = {path.as_posix(): _text(root / path) for path in sorted(touched)}
         self._files = {
-            path: text for path, text in self.all.items() if _CODE.search(path) or path.endswith((".ambr", ".snap"))
+            path: text for path, text in self.all.items() if _CODE.search(path) or path.endswith(_STORED)
         }
         self._stems = {path: PurePosixPath(path).stem for path in self._files}
         self._lines: dict[str, list[str]] = {}
@@ -1001,7 +1250,7 @@ class _Tests:
         if self._stored is None:  # Sorted by the end of each name, because a runner can put more in front of it.
             found = [
                 (path, text.count("\n", 0, match.start()) + 1, match)
-                for path, text in self._files.items() if path.endswith((".ambr", ".snap")) for match in _SNAPSHOT.finditer(text)
+                for path, text in self._files.items() if path.endswith(_STORED) for match in _SNAPSHOT.finditer(text)
             ]
             self._stored = sorted(
                 (_plain(match[1] or match[2])[::-1], order, path, line, match[0]) for order, (path, line, match) in enumerate(found)
@@ -1021,6 +1270,9 @@ class _Tests:
     def differs(self, test: str, other: _Tests) -> bool:
         one, two = self.find(test)[2], other.find(test)[2]
         return bool(one and two and one != two) or self.snapshot(test)[2] != other.snapshot(test)[2]
+
+    def holds_tests(self, path: PurePosixPath) -> bool:
+        return bool(self._index(path.as_posix()).tests)
 
     def blocks(self, path: str, line: int) -> list[tuple[int, int]]:
         """First and last line of each block around a line, the nearest first."""
@@ -1168,6 +1420,8 @@ class _Tests:
             return False
         name, owner = PurePosixPath(path), test.partition("::")[0]
         file = ((name.parent.parent if name.parent.name == "__snapshots__" else name.parent) / name.stem).as_posix()
+        if name.suffix == ".snapshot":  # Node.js reports the blocks in place of the file.
+            return _plain(lead) != _plain(_outer(owner))
         if name.suffix == ".snap":  # Jest and Vitest write the whole name.
             return bool(lead) or (file in self.owners and file != _file(owner))
         names = _dotted(f"{file}.py")
@@ -1365,21 +1619,46 @@ def _last_line(lines: list[str], first: int, quoted: Container[int] = ()) -> int
     return last
 
 
+def _syntax(text: str) -> list[ast.AST]:
+    """All parts of a Python file. Empty when Python cannot read it."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # Old code can hold odd escapes.
+            return list(ast.walk(ast.parse(text)))
+    except (MemoryError, RecursionError, SyntaxError, ValueError):
+        return []
+
+
+def _examples(text: str) -> tuple[int, list[str]]:
+    """First line and lines of the doctests of a module."""
+    first, lines = 0, []
+    strings = (node for node in _syntax(text) if isinstance(node, ast.Constant) and isinstance(node.value, str) and ">>>" in node.value)
+    for node in sorted(strings, key=lambda node: node.lineno):
+        try:
+            examples = doctest.DocTestParser().get_examples(str(node.value))
+        except ValueError:
+            continue
+        first = first or (node.lineno + examples[0].lineno if examples else 0)
+        lines += [line for one in examples for line in f">>> {one.source}{one.want}".splitlines()]
+    return first, lines
+
+
 def _inside_tests(text: str, suffix: str, doctests: bool) -> tuple[int, list[str]]:
     """First line and lines of the tests inside a code file. For Python these are its examples."""
     if suffix == ".py":
-        try:
-            examples = doctest.DocTestParser().get_examples(text) if doctests else []
-        except ValueError:
-            examples = []
-        lines = [line for one in examples for line in f">>> {one.source}{one.want}".splitlines()]
-        return (examples[0].lineno + 1 if examples else 0), lines
+        return _examples(text) if doctests and ">>>" in text else (0, [])
     match = _INSIDE.search(text)
     if not match:
         return 0, []
     lines, first = _lines(text), text.count("\n", 0, match.start()) + 1
     opening = next((at for at in range(first, len(lines) + 1) if "{" in lines[at - 1]), first)
     return first, lines[first - 1:_last_line(lines, opening, _in_literal(text, suffix))]
+
+
+def _only_examples(path: PurePosixPath, *roots: Path) -> bool:
+    """Whether a file is code with examples in it, as in "pytest --doctest-modules src/cart.py"."""
+    text = next(filter(None, (_text(root / path) for root in roots)), "") if path.suffix == ".py" else ""
+    return ">>> " in text and not _TEST_FUNCTION.search(text)
 
 
 def _inside_edits(base: Path, tree: Path, judges: Judges, doctests: bool) -> tuple[Edit, ...]:
@@ -1551,6 +1830,12 @@ def _difference(old: list[str], new: list[str]) -> tuple[list[str], int]:
     return shown, start + parts[0][3] if parts else 0
 
 
+def _loaded(run: Mapping[str, str], source: _Tests) -> dict[str, str]:
+    """A run in which a file that does not load is an error. node --test reports the file as if it were a failed test."""
+    files = {f"test::{path}" for path, text in source.all.items() if _LOOSE_TEST.search(text)}
+    return {name: "error" if outcome == "failed" and name in files else outcome for name, outcome in run.items()}
+
+
 def _counts(tests: Mapping[str, str] | None) -> tuple[int | None, int | None]:
     if tests is None:
         return None, None
@@ -1681,7 +1966,7 @@ def _pin_judges(base: Path, tree: Path, judges: Judges) -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target, follow_symlinks=False)
     for name in map(PurePosixPath, _names(tree)):
-        if name.name == "package.json":
+        if name.name in _PACKAGES:
             _pin_package(base / name, tree / name)
 
 
@@ -1718,12 +2003,13 @@ def _changed_judges(base: Path, tree: Path, judges: Judges) -> frozenset[PurePos
     """The files that judge and differ between the base and the change."""
     names = set(map(PurePosixPath, [*_names(base), *_names(tree)]))
     changed = {name for name in names if name in judges and not _same(base / name, tree / name)}
-    packages = {name for name in names if name.name == "package.json" and (tree / name).is_file()}
+    packages = {name for name in names if name.name in _PACKAGES and (tree / name).is_file()}
     return frozenset(changed | {name for name in packages if _pinned_package(base / name, tree / name) is not None})
 
 
-def _untracked(workspace: Path) -> tuple[list[str], list[str]]:
-    """What the tests may need and git does not hold: filled submodules, and generated modules or built extensions."""
+def _untracked(workspace: Path) -> tuple[list[str], set[str], list[str]]:
+    """What the tests may need and git does not hold: filled submodules, the packages of a part of the project
+    such as web/node_modules, and generated modules or built extensions."""
     git = ["git", "-C", str(workspace)]
     listed = subprocess.run([*git, "ls-files", "-s", "-z"], capture_output=True, check=False)
     entries = (entry.partition("\t") for entry in os.fsdecode(listed.stdout).split("\0"))
@@ -1732,18 +2018,27 @@ def _untracked(workspace: Path) -> tuple[list[str], list[str]]:
         [*git, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
         capture_output=True, check=False,
     )
-    files = []
+    files, installed = [], set()
     for name in os.fsdecode(ignored.stdout).split("\0"):
+        lead, packages, _ = f"{name}/".partition("/node_modules/")
+        if packages and not lead.startswith("node_modules/"):
+            installed.add(f"{lead}/node_modules")
         if not name.endswith(tuple(_CARRIED_SUFFIXES)):
             continue
         path = PurePosixPath(name)
         if not _is_judge(path) and not _NOT_CARRIED.intersection(path.parts) and (workspace / name).is_file():
             files += [name] if not (workspace / name).is_symlink() else []
-    return modules, files
+    return modules, installed, files
 
 
-def _carry(workspace: Path, tree: Path, modules: Iterable[str], files: Iterable[str]) -> None:
+def _carry(workspace: Path, tree: Path, modules: Iterable[str], installed: Iterable[str], files: Iterable[str]) -> None:
     """Give a copy what git does not hold."""
+    for name in installed:
+        if (tree / name).parent.is_dir() and not os.path.lexists(tree / name):
+            try:
+                (tree / name).symlink_to(workspace / name, target_is_directory=True)
+            except OSError:  # Windows allows links only to some accounts. The tests may not need this one.
+                pass
     for name in modules:
         source, target = workspace / name, tree / name
         if target.is_dir() and not target.is_symlink() and not any(target.iterdir()):
@@ -1793,7 +2088,10 @@ def open_gate(
 _ANSWERS = {
     "COMMAND_FAILED": "The check command failed.",
     "REPORT_SHOWS_FAILURE": "The command exited 0, but its report shows a failed test.",
-    "NO_TEST_REPORT": "The command left no test report, so nobody knows whether a test ran. If it writes a JUnit file itself, name that file as the report.",
+    "NO_TEST_REPORT": (
+        "The command left no test report, so nobody knows whether a test ran. The gate asks for one unless the command names a report"
+        " of its own, starts several runners or one that the gate does not know. Then let it write JUnit files and name those as the report."
+    ),
     "NO_TEST_EXECUTED": "No test ran. Every one was skipped, deselected or missing.",
     "BASE_TEST_GONE": "Tests that pass on the base do not pass on the new code, and this change no longer runs them.",
     "BASE_FAILURE_HIDDEN": "Tests that already failed still fail, and this change no longer runs them.",
@@ -1868,7 +2166,7 @@ def format_gate_markdown(
     told = {name for edit in shown for name in edit.names}
     unloaded = {name for edit in result.edits if edit.what == "unable to load" for name in edit.names} - told
     if unloaded:
-        lines += ["", f"{len(unloaded)} more unchanged test(s) do not load on the new code until this change edits what they share a file or package with."]
+        lines += ["", f"{len(unloaded)} more unchanged test(s) do not run on the new code until this change edits what they share a file or package with."]
     for title, names in (
         ("Failed", result.failing),
         ("No longer run", result.lost()),
@@ -1886,7 +2184,7 @@ def format_gate_markdown(
 def _told(edit: Edit, code_cell: Callable[[str], str]) -> str:
     """Tell what happened to a test. Names come from source, so they are escaped."""
     if edit.what == "unable to load":
-        return f"{code_cell(edit.test)} do not load on the new code. They pass once this change edits what they share a file or package with"
+        return f"{code_cell(edit.test)} do not run on the new code. They pass once this change edits what they share a file or package with"
     more, place = len(edit.names) - 1, f" in {code_cell(f'{edit.path}:{edit.line}')}" if edit.path else ""
     others = ", ".join(map(code_cell, edit.others[:3])) + (f" and {len(edit.others) - 3} more" if len(edit.others) > 3 else "")
     if edit.what == "rewritten around" or (edit.what == "rewritten" and others):  # As far as its source tells, the test is the same.
@@ -2058,6 +2356,8 @@ def main(args: list[str] | None = None) -> int:
     parser.add_argument("--hook", action="store_true", help="run as a Claude Code Stop hook: exit 2 sends the agent back once")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- and then the command that runs your tests (default: found from the project)")
     options = parser.parse_args(args)
+    if hasattr(sys.stdout, "reconfigure"):  # On Windows, a pipe cannot hold every sign that a name can hold.
+        sys.stdout.reconfigure(errors="backslashreplace")
     for name in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_WORK_TREE"):
         os.environ.pop(name, None)  # Git sets these for a hook. They would lead each copy back to this repository.
     if options.demo:
@@ -2099,7 +2399,7 @@ def main(args: list[str] | None = None) -> int:
             exit_code = _call(command, root, {**environment, **settings}, options.timeout, output)
             result = gate.judge(exit_code, base)
             stale = _state(root, untracked) != before or _git(root, "rev-parse", "HEAD").decode().strip() != head
-    except (ReplayError, ValueError, AttributeError) as error:
+    except (AttributeError, OSError, ReplayError, ValueError) as error:
         print(f"test gate: {error}. Nothing was checked.", file=sys.stderr)
         return 2 if options.hook else 3  # In a hook only exit 2 reaches the agent.
     verdict = "HOLD" if stale and result.verdict != "FAIL" else result.verdict
@@ -2108,8 +2408,9 @@ def main(args: list[str] | None = None) -> int:
         answers.append("Files changed while the tests ran, so the result belongs to neither version.")
     if result.replay_note:
         answers.append(f"Reason: {result.replay_note}." + (f" Its last error: {result.replay_said}" if result.replay_said else ""))
+    place = "" if Path(start).resolve() == root.resolve() else " in the root folder of the repository"
     compared = (
-        f"{shlex.join([PurePosixPath(argv[0]).name, *argv[1:]])}, compared with {base[:12]}{'' if base.startswith(named) else f' ({named})'}. "
+        f"{shlex.join([PurePosixPath(argv[0]).name, *argv[1:]])}{place}, compared with {base[:12]}{'' if base.startswith(named) else f' ({named})'}. "
         f"{result.suite_runs} run(s), {time.monotonic() - started:.1f}s."
     )
     if options.hook:  # Claude Code reads stdout of a hook as its own JSON, so only stderr is used.
@@ -2150,7 +2451,7 @@ def main(args: list[str] | None = None) -> int:
             ],
             "command": argv, "suite_runs": result.suite_runs, "base": base, "head": head, "disk_sha256": before,
             "is_correctness_proof": False,
-        }, ensure_ascii=False, indent=2))
+        }, ensure_ascii="utf" not in (sys.stdout.encoding or "utf-8").lower(), indent=2))
     if verdict == "PASS":
         return 0
     return 1 if verdict == "FAIL" else 2

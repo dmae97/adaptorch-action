@@ -34,7 +34,7 @@
   <a href="https://arxiv.org/abs/2602.16873"><img alt="arXiv 2602.16873" src="https://img.shields.io/badge/arXiv-2602.16873-b31b1b?style=flat-square&logo=arxiv&logoColor=white"></a>
 </p>
 
-**AdaptOrch PR Guard** is a GitHub Action that shows what a pull request did to its tests: which ones really ran, which ones it hid or rewrote, and whether the new ones fail without the change. It also flags potential secrets, source edits without test changes, and workflow changes. It works on pull requests from developers and AI coding agents, runs on your runner and needs no AdaptOrch account, API key or model provider.
+**AdaptOrch PR Guard** is a GitHub Action that shows what a pull request did to its tests: how many really ran, which ones it hid or rewrote, and whether the new ones fail without the change. It also flags potential secrets, source edits without test changes, and workflow changes. It works on pull requests from developers and AI coding agents, runs on your runner and needs no AdaptOrch account, API key or model provider.
 
 ## Check that the tests really ran
 
@@ -52,15 +52,15 @@ Save [this workflow](examples/adaptorch-test-gate.yml) as `.github/workflows/ada
           test-gate: report # enforce blocks the job
 ```
 
-The gate compares with the base of the pull request. In a workflow of your own, set `fetch-depth: 0` in `actions/checkout`, as the linked one does.
+The gate compares with the base of the pull request. In a workflow of your own, set `fetch-depth: 0` in `actions/checkout`, as the linked one does. The runner needs Python 3.11 or newer.
 
 | Question | How the gate finds out |
 | --- | --- |
 | Did the tests run at all? | It reads the outcome of each test. A run that skipped every test is no pass. |
-| Did the change hide or rewrite a test? | It runs the same command on the new code with the test files, snapshots and mocks of the base, and compares test by test. |
+| Did the change hide, skip or rewrite a test that would otherwise fail? | It runs the same command on the new code with the test files, snapshots and mocks of the base, and compares test by test. |
 | Do the new tests show what the change does? | It runs the new and edited tests on the old code and counts those that fail there. `test-proof: 'false'` leaves this run out. |
 
-**No setup for the usual runners.** pytest, `python -m unittest`, Vitest, Jest, `node --test`, Mocha, `bun test`, `deno test` and `go test` work as they are, also behind `npm test`, `pnpm test` or `yarn test` when the script ends with the runner. The gate turns the watch mode of Vitest and Jest off. For any other runner, write a JUnit file and name it in `test-report`. Name it there too when your command already asks for a report of its own, such as `pytest --junitxml=out.xml`.
+**No setup for the usual runners.** pytest, `python -m unittest`, Vitest, Jest, `node --test`, Mocha, `bun test`, `deno test` and `go test` work as they are, also behind `npm test`, `pnpm test` or `yarn test` when the script ends with the runner and starts only this one. The gate turns the watch mode of Vitest and Jest off. For any other runner, write a JUnit file and name it in `test-report`. Do the same when the gate says that the command left no test report, for example because a script already names a report file or sets `NODE_OPTIONS` itself. The command then runs as it is, so it has to end by itself, as `vitest run` does.
 
 Try it on your machine before you add it. This needs Git, Python 3.10+ and [uv](https://docs.astral.sh/uv/), and no account:
 
@@ -75,17 +75,17 @@ uvx --from git+https://github.com/dmae97/adaptorch-skills@v1.3.0 adaptorch-gate 
 | `HOLD` | No test ran. Or a test of the base no longer passes and this change no longer runs it | Same as `REVIEW` |
 | `FAIL` | The command failed, or it exited 0 while its report shows a failed test | Job fails. No label helps |
 
-For each test in question the summary shows the file, the line, and the old next to the new source, and an annotation marks the line in the pull request. When the test itself is the same, it shows what changed around it, such as a helper or a `beforeEach`. How many new tests fail without the change never alters the verdict.
+For up to five tests in question the summary shows the file, the line, and the old next to the new source, and an annotation marks the line in the pull request. When the test itself is the same, it shows what changed around it, such as a helper or a `beforeEach`. If it cannot find that line, as with `.only` on another test, it names the changed files. How many new tests fail without the change never alters the verdict.
 
-Start with `report`. It writes the verdict to the job summary and never blocks. Move to `enforce` when the verdicts of your last pull requests make sense to you.
+Start with `report`. It writes the verdict to the job summary, and the verdict alone never blocks. A failing `check-command` or a potential secret still fails the job. Move to `enforce` when the verdicts of your last pull requests make sense to you.
 
 A failed job stops a merge only when the branch requires that job. Add `test-gate` as a required status check in a [ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets). For a private repository, rulesets need a paid GitHub plan.
 
 The label counts for the commit it was added on. After a new push, remove it and add it again. The example workflow starts a run when a label changes. Another label on the same commit starts one too, and that run needs the waiver label added again.
 
-**Which files count as tests.** Everything in a folder called `test`, `tests`, `__tests__`, `spec`, `specs`, `testdata`, `__snapshots__`, `__mocks__` or `__fixtures__`, in a folder such as `Shop.Tests`, the usual file names of the runners above, stored snapshots, and the settings of the runners. The gate also takes the names in `python_files` from your pytest settings, such as the `tests.py` of a Django app, the files that your test report names, and data files that a test names and no code does. A file that your code imports counts as code.
+**Which files count as tests.** Everything in a folder called `test`, `tests`, `__tests__`, `spec`, `specs`, `testdata`, `__mocks__`, `__fixtures__`, `__testfixtures__`, `__snapshots__`, `__file_snapshots__`, `__image_snapshots__` or `__screenshots__`, in a folder such as `Shop.Tests`, the usual file names of the runners above, helpers with a name such as `test-utils.js` or `setupTests.js`, stored snapshots, and the settings of the runners. The gate also takes the names in `python_files` from your pytest settings, such as the `tests.py` of a Django app, the files that your test report names, the setup files in the settings of Jest, Vitest and Playwright, and data files below the root folder that a test names and no code does. A script such as `cart-test.js` counts when it holds tests. Outside of these folders, a Python file or a helper that your code imports counts as code.
 
-**What we measured, 2026-12-25.** We ran the gate on the last 20 code changes of 14 open source projects in Python, JavaScript and Go. None of them was used to make the rules for the verdicts. Of these 280 changes, 258 pass their own tests on our machine and could be judged.
+**What we measured, 2026-12-25.** We ran the gate on the last 20 code changes of 14 open source projects in Python, JavaScript and Go. None of them was used to make the rules for the verdicts. Of these 280 changes, 258 pass their own tests on our machine and could be judged. This was shortly before the last fixes of v1.3.0, which are not in the numbers.
 
 - 18 of 258 got `REVIEW` or `HOLD`: 7%, with a 95% interval of 4% to 11%, and of 3% to 12% when whole projects are resampled. Each one was compared with its diff. Every time the change had altered, skipped or dropped a test of the base that fails on the new code. So this is how often a person has to look, not a count of bugs.
 - The command ran 2.8 times per change on average, the first run included.
@@ -94,13 +94,13 @@ The label counts for the commit it was added on. After a new push, remove it and
 
 Rates differ between projects. Earlier versions of the gate flagged 34 of 280 changes in another 14 projects (12%, interval 9% to 17%), and 12 of 49 in an app that takes AI-written pull requests (24%, 15% to 38%).
 
-**What it misses.** These pass: code that recognizes the input of a test, product code that patches the test runner or its report from inside the test process or takes tests out of the run, and a `check-command` that runs only part of the suite. Tests inside a code file, such as a doctest or a Rust `mod tests`, cannot run without the code around them. When an old one changes, the gate says `REVIEW` and shows it. A new test that is skipped from the start passes too, but the summary names it. Protect `.github/workflows` with a CODEOWNERS rule, because a pull request can change the command itself. An agent whose token may edit labels can add the waiver label itself. A `PASS` covers only the tests that ran. It does not prove that the change is correct.
+**What it misses.** These pass: code that recognizes the input of a test, product code that patches the test runner or its report from inside the test process or takes tests out of the run, and a `check-command` that runs only part of the suite. Tests that share a file with the code cannot run without it. When an old doctest, a Rust `mod tests` or an in-source test of Vitest changes, the gate says `REVIEW` and shows it. In other files of this kind the change goes unnoticed. Parts of the project that the tests load from an installation, such as npm workspaces or compiled extensions, stay at the new code in every run, so a new test can read as passing on the old code. A new test that needs a file that Git ignores can read as one that fails without the change. A new test that is skipped from the start passes too, but the summary names it. Protect `.github/workflows` with a CODEOWNERS rule, because a pull request can change the command itself. An agent whose token may edit labels can add the waiver label itself. A `PASS` covers only the tests that ran. It does not prove that the change is correct.
 
 **What it runs.** Your tests, with your runner's permissions, as `check-command` does. AdaptOrch and GitHub tokens are removed from the environment first. New tests on the old code get at most three times the time of the first run (at least 60 seconds) and, on Linux, four times its memory (at least 2 GB), because a test of a repaired endless loop would hang there. Do not use it with `pull_request_target`.
 
-**What it shows.** Up to 12 changed lines for each of 5 tests appear in the job summary and, if you turn it on, in the pull request comment. When the tests of the base cannot start on the new code, the last error line of that run appears there too. Lines that look like credentials are redacted. SARIF and receipts hold places and counts, never source.
+**What it shows.** Up to 12 changed lines for each of 5 tests appear in the job summary and, unless `comment-on-pr` is `'false'`, in the pull request comment. When the tests of the base cannot start on the new code, the last error line of that run appears there too. Lines that look like credentials are redacted. SARIF and receipts hold places and counts, never source.
 
-The [guide](https://github.com/dmae97/adaptorch-skills/blob/main/docs/test-gate.md) describes the steps, the pre-push hook and related tools.
+The [guide](https://github.com/dmae97/adaptorch-skills/blob/main/docs/test-gate.md) describes the steps, more limits, the pre-push hook and related tools.
 
 ## Add a read-only pull request check
 
@@ -318,7 +318,7 @@ Use `review_stages` in order: review earlier `module_graph.waves` before their i
 No. Omit `api-key` to run keyless local PESCO-LITE mode with zero outbound API calls (only optional sticky PR comments call the GitHub API using `github-token`).
 
 **Does it emit raw secret values or source code into logs, SARIF, or receipts?**
-No. Secret findings emit rule name, file path, and line number only. With `test-gate` on, the job summary and the optional comment show up to 12 changed lines of each test in question. Lines that look like credentials are redacted there. SARIF `partialFingerprints` hash only rule ID, URI, line, and subrule. Zero-Source receipts record only canonical SHA-256 digests, counts, and check statuses.
+No. Secret findings emit rule name, file path, and line number only. With `test-gate` on, the job summary and the optional comment show up to 12 changed lines of each test in question. Lines that look like credentials are redacted there. SARIF `partialFingerprints` hash only rule ID, URI, line, and subrule or test name. Zero-Source receipts record only canonical SHA-256 digests, counts, and check statuses.
 
 **How does it handle Python, JS/TS, Go, and Rust cross-module dependencies?**
 When `actions/checkout` provides local source files, `review_graph.py` extracts imports across changed source modules (AST for Python, import/use patterns for JS/TS, Go, and Rust), detects circular dependencies with iterative Tarjan SCC, and outputs dependency-first review waves. Symlinks pointing outside `GITHUB_WORKSPACE` are ignored.
