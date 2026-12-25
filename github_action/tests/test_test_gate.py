@@ -30,6 +30,8 @@ from test_gate import (  # noqa: E402
     main as gate_main, open_gate, parse_json, parse_junit,
 )
 
+# The gate hands pytest its own options. When it judges this file, they are not meant for the runs inside these tests.
+os.environ.pop("PYTEST_ADDOPTS", None)
 HAS_PYTEST = importlib.util.find_spec("pytest") is not None
 # Windows can still hold a file here. The runner removes what is left.
 TemporaryDirectory = partial(tempfile.TemporaryDirectory, ignore_cleanup_errors=True)
