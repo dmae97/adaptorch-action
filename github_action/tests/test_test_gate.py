@@ -25,9 +25,9 @@ ACTION = ROOT / "github_action" / "main.py"
 sys.path.insert(0, str(ROOT / "github_action"))
 
 from test_gate import (  # noqa: E402
-    _ALWAYS_SKIPPED, Edit, GateResult, Judges, _called_tests, _changed_judges, _data_files, _default_command, _drop_caches, _edits, _folder, _inside_edits, _is_judge, _last_error,
-    _named_files, _names, _only_examples, _pin_judges, _pin_package, _ratio, _renamed, _reporting, _runner, _test_files, _Tests, check_pattern, format_gate_markdown,
-    main as gate_main, open_gate, parse_json, parse_junit,
+    _ALWAYS_SKIPPED, Edit, GateResult, Judges, _called_tests, _changed_judges, _data_files, _default_command, _drop_caches, _edits, _folder, _inside_edits, _is_judge, _lacking, _last_error,
+    _named_files, _names, _only_examples, _paths_into, _pin_judges, _pin_package, _ratio, _renamed, _reporting, _runner, _shape, _test_files, _Tests, check_pattern,
+    format_gate_markdown, main as gate_main, open_gate, parse_json, parse_junit,
 )
 
 # The gate hands pytest its own options. When it judges this file, they are not meant for the runs inside these tests.
@@ -271,6 +271,8 @@ class EvasiveChanges(GateCase):
             git(self.repo, "commit", "-qm", "script", "--allow-empty")
             wanted = ("REVIEW", "BASE_NOT_COMPARED", 1) if name == "go.sh" else ("PASS", "", 0)
             self.expect(*wanted, command=f"./{name}" if name == "go.sh" else name)
+            text = self.expect(*wanted, command=f"{self.repo.resolve()}/{name}")
+            self.assertEqual("the command could not start" in text, name == "go.sh", text)
             git(self.repo, "reset", "-q", "--hard", "base")
 
     @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
@@ -280,6 +282,59 @@ class EvasiveChanges(GateCase):
         (self.repo / "tests").symlink_to("weaker")
         self.commit({"weaker/test_cart.py": TESTS.replace("== 7", "== 10")})
         self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
+
+    def test_a_file_that_the_report_leaves_out_is_missed(self) -> None:
+        # Deno, jest-junit and Bun 1.4 do not name a file that does not load. Only the end of the run tells.
+        runner = RUNNER.replace('        cases.append((path.stem, "", "<error/>"))\n', "")
+        sums, moved = CART.replace("total", "add"), TESTS.replace("total", "add").replace("== 7", "== 10")
+        self.commit({"cart.py": FIXED, "run_tests.py": runner, "tests/test_one.py": "def test_one():\n    pass\n"})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": sums, "tests/test_cart.py": moved})
+        self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
+        self.commit({"tests/test_cart.py": None})
+        self.expect("HOLD", "BASE_TEST_GONE", 1)
+        # Here it loads on neither code.
+        self.commit({"tests/test_cart.py": TESTS})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"tests/test_cart.py": moved})
+        self.expect("REVIEW", "BASE_NOT_COMPARED", 1)
+        # A limit for the coverage that the old tests alone do not reach is another matter.
+        limit = "if not (root / 'tests' / 'test_new.py').exists():\n    print('ERROR: Coverage for lines (80%) does not meet global threshold (90%)')\n    sys.exit(1)\n"
+        self.commit({"cart.py": FIXED, "tests/test_cart.py": TESTS, "run_tests.py": RUNNER.replace("sys.exit(failed and", limit + "sys.exit(failed and")})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"tests/test_new.py": "def test_new():\n    assert True\n"})
+        self.expect("PASS", "", 0)
+
+    def test_a_go_package_that_builds_on_neither_code_is_told(self) -> None:
+        runner = """import pathlib, sys
+test, code = (pathlib.Path("cart", name).read_text(encoding="utf-8") for name in ("cart_test.go", "cart.go"))
+builds = ("Total(" in test) == ("Total(" in code)
+case = '<testcase classname="shop/cart" name="TestCoupon"/>' if builds else '<testcase classname="shop/cart" name=""><error/></testcase>'
+pathlib.Path("report.xml").write_text(f'<testsuite>{case}<testcase classname="shop/other" name="TestOne"/></testsuite>', encoding="utf-8")
+sys.exit(not builds)
+"""
+        test = "package cart\n\nfunc TestCoupon(t *testing.T) {\n\tif Total(3) != 7 {\n\t\tt.Fail()\n\t}\n}\n"
+        self.commit({"go.mod": "module shop\n", "run_tests.py": runner, "cart/cart.go": "package cart\n\nfunc Sum(off int) int { return 10 }\n", "cart/cart_test.go": test})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart/cart_test.go": test.replace("Total(3) != 7", "Sum(3) != 10")})
+        self.expect("REVIEW", "BASE_NOT_COMPARED", 1)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
+    def test_a_check_that_node_does_not_name_is_told_by_the_end_of_the_run(self) -> None:
+        # The report of node --test calls the test passed when only a check behind its subtests fails.
+        code = "export const total = (all, off = 0) => all.reduce((sum, one) => sum + one, 0) - off;\n"
+        test = (
+            "import assert from 'node:assert/strict';\nimport { test } from 'node:test';\nimport { total } from '../total.mjs';\n\n"
+            "test('cart', async (t) => {\n  await t.test('adds', () => {\n    assert.equal(total([5, 5]), 10);\n  });\n  assert.equal(total([5, 5], 3), 7);\n});\n"
+        )
+        run = {"command": "node --test", "AO_TEST_REPORT": "", "NODE_OPTIONS": ""}
+        self.commit({"tests/test_cart.py": None, "run_tests.py": None, "total.mjs": code, "test/total.test.mjs": test})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"total.mjs": code.replace(" - off;", ";"), "test/total.test.mjs": test.replace(", 7)", ", 10)")})
+        text = self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1, **run)
+        self.assertIn("`the command` passes only with what this change edits in `test/total.test.mjs`", text)
+        self.commit({"total.mjs": code, "test/total.test.mjs": test + "\ntest('nothing', () => {\n  assert.equal(total([]), 0);\n});\n"})
+        self.expect("PASS", "", 0, **run)
 
     def test_a_failure_behind_exit_code_0_fails(self) -> None:
         self.commit({"cart.py": "# nothing fixed\n" + CART})
@@ -448,6 +503,34 @@ class Shown(GateCase):
         text = self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
         self.assertNotIn("test_web", text)
         self.assertTrue((self.repo / "web" / "node_modules" / "left" / "index.js").is_file())
+
+    def test_a_check_behind_the_tests_counts_like_one_of_them(self) -> None:
+        # A check in afterAll, tearDownModule or TestMain fails the file, while the report calls each test in it passed.
+        runner = RUNNER.replace("if \"--no-report\"", "    if not getattr(module, 'after', int)() == 0:\n        cases.append((path.stem, '', '<error/>'))\n        failed = True\nif \"--no-report\"")
+        check = "\n\ndef after():\n    return total([5, 5], coupon=3) - 7\n"
+        tests = "from pathlib import Path\n\nfrom cart import total\n\n\ndef test_plain():\n    assert total([5, 5]) == 10\n"
+        self.commit({"cart.py": FIXED, "run_tests.py": runner, "tests/test_cart.py": tests + check, ".gitignore": BASE[".gitignore"] + ".env\n"})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "tests/test_cart.py": tests + check.replace("- 7", "- 10")})
+        text = self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
+        self.assertIn("`test_cart` passes only with what this change edits in `tests/test_cart.py:11`", text)
+        self.assertIn("| Tests of the base that pass only as rewritten here | 1 |", text)
+        self.commit({"tests/test_cart.py": tests})
+        self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1)
+        # What fails in every copy of the project, or in a copy of the change too, says nothing about the change.
+        # Nor does a file that goes together with the code, when none of its tests ran on the base.
+        write(self.repo, {".env": "RATE=1\n"})
+        needs = "\n\ndef after():\n    return 0 if Path('.env').is_file() else 1\n"
+        for old, new in (({"tests/test_cart.py": tests + needs}, {"cart.py": FIXED, "tests/test_more.py": Proof.NEW}), (
+            {"old.py": "", "tests/test_old.py": "import old\n", "tests/test_cart.py": tests}, {"old.py": None, "tests/test_old.py": None},
+        ), (
+            {"cart.py": FIXED, "tests/test_cart.py": tests + check},
+            {"cart.py": "import os\n\n\n" + FIXED.replace("- coupon", "- coupon * os.path.isfile('.env')"), "tests/test_cart.py": tests + check + "\n"},
+        )):
+            self.commit(old)
+            git(self.repo, "tag", "-f", "base")
+            self.commit(new)
+            self.assertEqual(self.run_action()[1]["gate-verdict"], "PASS")
 
     def test_a_stored_picture_is_named_and_not_printed(self) -> None:
         test = "from pathlib import Path\n\nfrom cart import label\n\n\ndef test_look():\n    assert Path('tests/look.png').read_bytes() == b'\\x89PNG\\0' + label(2).encode()\n"
@@ -695,6 +778,48 @@ class Policy(GateCase):
         self.commit({"cart.py": FIXED, "tests/test_cart.py": TESTS})
         self.expect("PASS", "BASE_HAS_NO_TESTS", 0)
 
+    def test_a_path_into_the_project_leads_into_the_copy(self) -> None:
+        # Else each copy would run the tests of the project itself, and they pass.
+        python, repo = Path(sys.executable).as_posix(), self.repo.resolve().as_posix()
+        starter = "import os, runpy\nos.chdir(os.environ['PROJECT'])\nrunpy.run_path('run_tests.py', run_name='__main__')\n"
+        self.commit({"cart.py": FIXED, "start.py": starter})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "tests/test_cart.py": TESTS.replace("== 7", "== 10")})
+        for command in (f'"{python}" "{repo}/run_tests.py"', f'"{python}" "{repo}/tests/../run_tests.py"', f'"{python}" start.py'):
+            with self.subTest(command):
+                self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1, command=command, PROJECT=str(self.repo.resolve()))
+
+    @unittest.skipIf(os.name == "nt", "the stand-in for Poetry is a script with a first line")
+    def test_the_environment_of_poetry_serves_the_copies(self) -> None:
+        # Poetry takes the environment that is active, else the one of the folder it stands in. A copy has none.
+        tool = self.temp / "tool" / "poetry"
+        write(tool.parent, {"poetry": f"#!{sys.executable}\nimport os, sys\nplace = os.environ.get('VIRTUAL_ENV') or os.path.abspath('.venv')\n"
+            "if sys.argv[1] == 'run':\n    os.execv(place + '/bin/python', [place + '/bin/python', *sys.argv[3:]])\nprint(place)\n"})
+        tool.chmod(0o755)
+        self.commit({"cart.py": FIXED, ".gitignore": BASE[".gitignore"] + ".venv/\n", "Makefile": "test:\n\tpoetry run python run_tests.py\n", "poetry.lock": ""})
+        git(self.repo, "tag", "-f", "base")
+        venv.create(self.repo / ".venv", symlinks=True)
+        with mock.patch.dict(os.environ, {"PATH": f"{tool.parent}{os.pathsep}{os.environ['PATH']}"}):
+            os.environ.pop("VIRTUAL_ENV", None)
+            self.commit({"tests/test_new.py": "def test_new():\n    assert True\n"})
+            self.expect("PASS", "", 0, command="poetry run python run_tests.py")
+            self.commit({"cart.py": CART, "tests/test_cart.py": TESTS.replace("== 7", "== 10")})
+            self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1, command="poetry run python run_tests.py")
+            # A Makefile can hold "poetry install", which would tie the environment to a copy. So it does not get there.
+            if shutil.which("make"):
+                self.expect("REVIEW", "BASE_NOT_COMPARED", 1, command="make test")
+
+    def test_what_git_ignores_is_found_through_a_variable(self) -> None:
+        reads = "import os, pathlib, shutil\n\n\ndef test_rows():\n    assert pathlib.Path(os.environ['DATA'], 'rows.csv').is_file()\n\n\ndef test_tool():\n    assert os.name == 'nt' or shutil.which('shoptool')\n"
+        ignored = BASE[".gitignore"] + "data/*\n!data/.gitkeep\nbin/shoptool\n"
+        self.commit({"cart.py": FIXED, ".gitignore": ignored, "data/.gitkeep": "", "bin/fetch.sh": "", "tests/shared.py": "", "tests/test_data.py": reads})
+        git(self.repo, "tag", "-f", "base")
+        write(self.repo, {"data/rows.csv": "5\n", "bin/shoptool": "#!/bin/sh\n"})
+        (self.repo / "bin" / "shoptool").chmod(0o755)
+        self.commit({"tests/shared.py": "THREE = 3\n", "tests/test_new.py": "def test_new():\n    assert True\n"})
+        repo = self.repo.resolve()
+        self.expect("PASS", "", 0, DATA=str(repo / "data"), PATH=f"{repo / 'bin'}{os.pathsep}{os.environ['PATH']}")
+
     def test_a_base_that_cannot_be_compared_is_not_a_pass(self) -> None:
         self.commit({"run_tests.py": None})
         git(self.repo, "tag", "-f", "base")
@@ -796,6 +921,12 @@ class Reports(unittest.TestCase):
             self.assertEqual(_changed_judges(base, same, Judges()), frozenset())
             _pin_judges(base, tree, Judges())
             self.assertEqual(json.loads((tree / "deno.json").read_text(encoding="utf-8")), {**old, "imports": new["imports"]})
+            # Deno also reads comments, and a comma behind the last entry.
+            notes = '{\n  // Where "test" looks: /* here\n  "imports": {"a": "https://a.dev/*/", /* one */ },\n  "test": {"include": ["src/"], %s}, // end\n}\n'
+            write(Path(temp, "old"), {"deno.jsonc": notes % ""})
+            write(Path(temp, "new"), {"deno.jsonc": notes % '"exclude": ["src/a_test.ts"],'})
+            _pin_judges(Path(temp, "old"), Path(temp, "new"), Judges())
+            self.assertEqual(json.loads(Path(temp, "new", "deno.jsonc").read_text(encoding="utf-8")), {**old, "imports": {"a": "https://a.dev/*/"}})
 
     def test_a_report_path_cannot_leave_the_workspace(self) -> None:
         for pattern in ("/etc/x.xml", "../x.xml", "a\\b.xml", "**/*.py", "*"):
@@ -827,7 +958,7 @@ class Runners(unittest.TestCase):
     def test_the_runner_is_found_behind_its_launcher(self) -> None:
         for command, test, runner in (
             ("npx vitest run", "", "vitest"), ("npx -y vitest@5 run", "", "vitest"), ("node_modules/.bin/jest --ci", "", "jest"),
-            ("cross-env A=1 npx mocha", "", "mocha"), ("go test ./...", "", "go"), ("node --test", "", "node"),
+            ("cross-env A=1 npx mocha", "", "mocha"), ("c8 --check-coverage --lines 95 -r text node --test", "", "node"), ("nyc -r lcov ./run.sh", "", ""), ("go test ./...", "", "go"), ("node --test", "", "node"),
             ("bun test", "vitest", "bun"), ("bun run test", "vitest", "vitest"), ("deno test -A", "", "deno"),
             ("npm test", "tsc --noEmit && vitest run", "vitest"), ("npm t", "NODE_ENV=test c8 mocha", "mocha"),
             ("npm test", "mocha --reporter mochawesome --reporter-options reportDir=out,quiet=true", "mocha"),
@@ -845,6 +976,70 @@ class Runners(unittest.TestCase):
             ("npm test -- --reporter=junit --outputFile=x.xml", "vitest run"), ("npm test -- --json --outputFile=x.json", "jest"),
         ):
             self.assertEqual(self.runner(command, test), "", (command, test))
+
+    def test_node_reads_its_options_up_to_the_first_file(self) -> None:
+        # It hands the rest to the tests, so a reporter there needs no place.
+        for command, test, runner in (
+            ("npm test", "node --test 'test/*.js' --test-reporter=spec", "node"), ("npm test -- --test-reporter=dot", "node --test test/a.js", "node"),
+            ("npm test -- --test-reporter dot", "node --test", "node --test-reporter"), ("node --test a.js --test-reporter=dot", "", "node"),
+            ("npm test", "node --import tsx --test --test-reporter spec 'test/*.ts'", "node --test-reporter"),
+            ("npm test", "node -r ./setup.js --test --test-concurrency 1 --test-reporter=dot test", "node --test-reporter"),
+            ("npm test", "tsx --tsconfig tsconfig.test.json --test --test-reporter=dot test/a.ts", "node --test-reporter"),
+            ("npm test", "node --test -- --test-reporter=dot", "node"),
+            ("npm test", "node --dns-result-order ipv4first --test --test-reporter dot", "node --test-reporter"),
+        ):
+            self.assertEqual(self.runner(command, test), runner, (command, test))
+
+    def test_a_copy_gets_the_command_without_the_tests_that_it_lacks(self) -> None:
+        # pytest, Go and Deno run nothing at all when one file is missing.
+        old = "def test_a():\n    pass\n\n\nclass Cart(Base):\n    def test_b(self):\n        pass\n"
+        with TemporaryDirectory() as folder:
+            base, change = Path(folder, "base"), Path(folder, "change")
+            files = {"tests/test_cart.py": old, "cart.go": "", "cart_test.go": "", "cart.test.js": "", "test/a.txt": ""}
+            write(base, files)
+            write(change, {**files, "cart/a.txt": "", "smoke/a.txt": "", "tests/test_cart.py": old + "\n    async def test_c(self):\n        pass\n\n\nclass Shop:\n    def test_b(self):\n        pass\n", "tests/test_new.py": old, "new_test.go": "", "new.test.js": "", "ci/new.ini": ""})
+            for command, left in (
+                ("pytest -q tests/test_cart.py tests/test_new.py", "pytest -q tests/test_cart.py"), ("pytest tests/test_new.py", None),
+                ("uv run pytest -x tests/test_cart.py::test_a tests/test_cart.py::Cart::test_c[1]", "uv run pytest -x tests/test_cart.py::test_a"),
+                ("python -m unittest tests.test_cart.Cart.test_b tests.test_cart.Cart.test_c tests.test_new", "python -m unittest tests.test_cart.Cart.test_b"),
+                ("pytest tests/test_cart.py::Cart::test_b tests/test_cart.py::Shop::test_b", "pytest tests/test_cart.py::Cart::test_b"),
+                # Cart gets this one from another class, so only the runner can tell whether it is there.
+                ("python -m unittest tests.test_cart.Cart.test_base tests.test_new", "python -m unittest tests.test_cart.Cart.test_base"),
+                # Here "test" is a folder and no subcommand.
+                ("pytest test tests/test_new.py", "pytest test"), ("npx mocha test new.test.js", "npx mocha test"), ("npx jest test new.test.js", "npx jest test new.test.js"),
+                ("node --test test/**/*.test.js new.test.js", "node --test test/**/*.test.js"), ("npx --yes jest@30 new.test.js", None),
+                ("python -m unittest tests.test_new.Cart", None), ("pytest -c ci/new.ini -m smoke tests", "pytest -c ci/new.ini -m smoke tests"),
+                ("go test cart.go cart_test.go new_test.go", "go test cart.go cart_test.go"), ("go test ./...", "go test ./..."),
+                ("npx jest --runTestsByPath cart.test.js new.test.js", "npx jest --runTestsByPath cart.test.js"),
+                # A word of Jest, Vitest and Bun is a filter, which can fit old tests too, also when the change has a new folder of that name.
+                ("npx vitest run cart new.test.js", "npx vitest run cart new.test.js"), ("npx jest smoke cart.test.js", "npx jest smoke cart.test.js"),
+                ("npx jest new.test.js", None), ("bun test ./new.test.js smoke", None), ("npx jest new|cart", "npx jest new|cart"),
+                ("deno test -A new.test.js", None), ("npm test -- new.test.js", "npm test -- new.test.js"), ("make smoke", "make smoke"),
+            ):
+                words, found = command.split(), _lacking(command.split(), change, base)
+                self.assertEqual(None if found is None else " ".join(word for at, word in enumerate(words) if at not in found), left, command)
+                self.assertEqual(_lacking(words, change, change), set())
+
+    def test_a_path_into_the_project_is_found_however_it_is_written(self) -> None:
+        with TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            project = home / "my shop"
+            project.mkdir()
+            one, link = project.as_posix(), home / "link"
+            with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home), "PWD": str(project)}):
+                paths = _paths_into(project)
+            for text, left in (
+                (f"{one}/tests/a.py::test_b", "[/tests/a.py]::test_b"), (one, "[None]"), (f"--rootdir={one}", "--rootdir=[None]"),
+                (f"cd '{one}' && pytest", "cd '[None]' && pytest"), (f"-C{one}/web", "-C[/web]"), (f"--import=file://{one}/a.mjs", "--import=file://[/a.mjs]"),
+                (f"/usr/bin:{one}/bin:/bin", "/usr/bin:[/bin]:/bin"), ("cd ~/my shop/web", "cd [/web]"), ('"$HOME/my shop"', '"[None]"'),
+                (f"{one}-old/tests", None), (f"/mnt{one}/tests" if os.name != "nt" else "tests", None), ("tests/a.py", None),
+            ):
+                self.assertEqual(paths.sub(lambda match: f"[{match[1]}]", text), text if left is None else left)
+            if os.name != "nt":
+                link.symlink_to(project, target_is_directory=True)
+                with mock.patch.dict(os.environ, {"PWD": str(link / "web")}):
+                    self.assertTrue(_paths_into(project).search(f"{link}/tests"))
+                self.assertFalse(_paths_into(Path("/")).search("/usr/bin"))
 
     def test_a_script_that_starts_several_runners_gets_no_report(self) -> None:
         # Each of them would write over the report of the one before it, so a failure there could stay unseen.
@@ -1005,6 +1200,12 @@ class Named(unittest.TestCase):
         for name, path, line in (("test_a.One::test_it", "test_a.py", 2), ("example.invalid/shop/b::TestNew/sub", "b/b_test.go", 3)):
             self.assertEqual(before.find(name)[:2], (path, line))
             self.assertEqual(after.find(name), ("", 0, []))
+        # A package that the base lacks can be one that the change moved.
+        moved = {"go.mod": old["go.mod"], "b/b_test.go": go, "in/a/a_test.go": go}
+        before, after = self.pair({**old, "in/a/a_test.go": ""}, {**moved, "a/a_test.go": ""}, "example.invalid/shop/in/a", "example.invalid/shop/b")
+        shutil.rmtree(before._root / "in")
+        self.assertEqual(before.find("example.invalid/shop/in/a::TestNew")[:2], ("a/a_test.go", 3))
+        self.assertEqual(after.find("example.invalid/shop/in/a::TestNew")[:2], ("in/a/a_test.go", 3))
         # A class that has no tests of its own in the report can hand them down.
         base = {"test_a.py": "class Base:\n    def test_it(self):\n        assert 0\n\n\nclass One(Base):\n    pass\n"}
         self.assertEqual(self.pair(base, base, "test_a.One")[0].find("test_a.One::test_it")[1], 2)
@@ -1038,6 +1239,24 @@ class Named(unittest.TestCase):
         self.assertEqual(tests.blocks("a.test.js", 10), [(2, 13)])
         self.assertEqual(tests.find("example.invalid/a::TestRaw")[1:], (3, go.split("\n")[2:9]))
         self.assertEqual(tests.find("example.invalid/a::TestNo"), ("", 0, []))
+
+    def test_long_texts_do_not_keep_the_gate_busy(self) -> None:
+        script = "it('reads', () => {\n  expect(read()).toBe('" + "\\u0041" * 5000 + "');\n});\nit.each(table)('" + "%s " * 40 + "end', (a) => {\n  check(a);\n});\n"
+        tests, _ = self.pair({"a.test.js": script}, {}, "a.test.js")
+        started = time.monotonic()
+        self.assertEqual(tests.find("a.test.js::reads")[1], 1)
+        self.assertEqual(tests.find(f"a.test.js::{'word ' * 400}end")[1], 4)
+        self.assertEqual(tests.find(f"a.test.js::{'word ' * 400}"), ("", 0, []))
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_title_with_gaps_is_found_by_the_parts_that_stand(self) -> None:
+        for known, title, found in (
+            (["adds ", " to ", ", is ", ""], "adds 1 to 2, is 3", True), (["adds ", " to ", ", is ", ""], "cart adds to to to 2, is , is \n", True),
+            (["adds ", " to ", ", is ", ""], "adds 1, is 2 to 3", False), (["adds ", " to ", ", is ", ""], "radds 1 to 2, is 3", False),
+            (["", " (", ")"], "total (a) (b)", True), (["", " (", ")"], "total (a) of b", False), (["a ", " a"], "a a", False), (["a ", " a"], "a  a", True),
+            (["a", *["b"] * 120, "c"], "a" + "b" * 120 + "c", True),
+        ):
+            self.assertEqual(bool(_shape(known).search(title)), found, (known, title))
 
     def test_what_changed_around_a_test_is_told_apart_from_the_test(self) -> None:
         script = (
@@ -1306,10 +1525,10 @@ class NamesOfTheProject(unittest.TestCase):
 
 
 class OnDisk(GateCase):
-    def run_local(self, *options: str, stdin: str = "", **extra: str) -> tuple[int, dict[str, object], str]:
+    def run_local(self, *options: str, stdin: str = "", python: str = sys.executable, **extra: str) -> tuple[int, dict[str, object], str]:
         done = subprocess.run(
             [sys.executable, "-B", str(ROOT / "github_action" / "test_gate.py"), "--report", "report.xml", *options,
-             "--", sys.executable, "run_tests.py"],
+             "--", python, "run_tests.py"],
             cwd=self.temp if "--hook" in options else self.repo, input=stdin, capture_output=True, text=True,
             encoding="utf-8", check=False,
             env={**os.environ, "PYTHONUTF8": "1", "CLAUDE_PROJECT_DIR": str(self.repo), **extra},
@@ -1323,6 +1542,15 @@ class OnDisk(GateCase):
         write(self.repo, {"tests/test_cart.py": TESTS.replace("def test_label", "def no_label"), "cart.py": FIXED.replace("{n} items", "{n}")})
         code, result, text = self.run_local()
         self.assertEqual((code, result["reasons"], result["no_longer_run"]), (2, ["BASE_TEST_GONE"], ["test_cart::test_label"]), text)
+
+    def test_an_environment_that_git_does_not_ignore_stays_where_it_is(self) -> None:
+        # Before Python 3.13, python -m venv leaves no .gitignore in it.
+        venv.create(self.repo / ".venv", symlinks=os.name != "nt")
+        (self.repo / ".venv" / ".gitignore").unlink(missing_ok=True)
+        write(self.repo, {"cart.py": FIXED, "tests/test_new.py": "def test_new():\n    assert True\n"})
+        python = self.repo.resolve().joinpath(".venv", *(("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")))
+        code, found, told = self.run_local(python=str(python))
+        self.assertEqual((code, found.get("verdict"), found.get("reasons")), (0, "PASS", []), told)
 
     def test_the_answer_tells_where_the_command_ran(self) -> None:
         write(self.repo, {"cart.py": FIXED, "docs/index.md": ""})
@@ -1554,6 +1782,92 @@ class WithPytest(GateCase):
                     "REVIEW", "BASE_EXPECTATION_CHANGED", 1, command=f'"{python}" -m pytest {words}', AO_TEST_REPORT="",
                     PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONPATH=str(self.repo),
                 )
+
+    def expect_words(self, words: str, verdict: str, reasons: str, **extra: str) -> str:
+        python = Path(sys.executable).as_posix()
+        return self.expect(
+            verdict, reasons, int(verdict != "PASS"), command=f'"{python}" -m pytest -q -p no:cacheprovider {words}', AO_TEST_REPORT="",
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONPATH=str(self.repo), **extra,
+        )
+
+    def test_a_command_that_also_names_a_new_test_is_compared(self) -> None:
+        # pytest runs nothing when one of the files is missing, as the new one is on the base.
+        more = "from cart import label\n\n\ndef test_more():\n    assert label(3) == '3 items'\n"
+        self.commit({"cart.py": FIXED})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "tests/test_cart.py": TESTS.replace("== 7", "== 10"), "tests/test_more.py": more})
+        self.expect_words("tests/test_cart.py tests/test_more.py", "REVIEW", "BASE_EXPECTATION_CHANGED")
+        self.expect_words("tests/test_cart.py::test_plain tests/test_cart.py::test_coupon tests/test_more.py::test_more", "REVIEW", "BASE_EXPECTATION_CHANGED")
+        self.commit({"tests/test_cart.py": TESTS.split("def test_coupon")[0] + "def test_label" + TESTS.split("def test_label")[1]})
+        self.expect_words("tests/test_more.py tests/test_cart.py", "HOLD", "BASE_TEST_GONE")
+        self.commit({"cart.py": FIXED, "tests/test_cart.py": TESTS})
+        self.expect_words("tests/test_cart.py tests/test_more.py", "PASS", "")
+        # The test moved into the only file that the command names, and expects another price there.
+        kept, _, moved = TESTS.partition("def test_coupon")
+        self.commit({"cart.py": CART, "tests/test_cart.py": kept, "tests/test_more.py": "from cart import label, total\n\n\ndef test_coupon" + moved.replace("== 7", "== 10")})
+        self.expect_words("tests/test_more.py", "REVIEW", "BASE_NOT_COMPARED")
+
+    def test_a_named_test_is_told_from_its_namesake_in_another_class(self) -> None:
+        kind = "import pytest\n\nfrom cart import label, total\n\n\nclass TestCart:\n    def test_one(self):\n        assert total([5, 5], coupon=3) == 7\n"
+        more = kind + "\n\nclass TestLabel:\n    def test_one(self):\n        assert label(3) == '3 items'\n"
+        self.commit({"cart.py": FIXED, "tests/test_cart.py": kind})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"tests/test_cart.py": more})
+        self.expect_words("tests/test_cart.py::TestLabel::test_one", "PASS", "BASE_HAS_NO_TESTS")
+        # Nobody edited the first one here, and here somebody did.
+        self.commit({"cart.py": CART, "tests/test_cart.py": more.replace("== 7", "== 10")})
+        self.expect_words("tests/test_cart.py::TestCart::test_one tests/test_cart.py::TestLabel::test_one", "REVIEW", "BASE_EXPECTATION_CHANGED")
+        # A case of a table that is new.
+        table = "import pytest\n\nfrom cart import total\n\nCASES = [(0, 10), (3, 7)]\n\n\n@pytest.mark.parametrize('off, want', CASES)\ndef test_off(off, want):\n    assert total([5, 5], off) == want\n"
+        self.commit({"cart.py": FIXED, "tests/test_cart.py": table})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "tests/test_cart.py": table.replace("(3, 7)", "(3, 10), (4, 10)")})
+        self.expect_words("tests/test_cart.py::test_off[4-10]", "HOLD", "BASE_TEST_GONE")
+
+    def test_a_path_in_the_options_of_pytest_leads_into_the_copy(self) -> None:
+        settings = "[pytest]\ntestpaths = tests\n"
+        self.commit({"cart.py": FIXED, "ci/pytest.ini": settings})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": CART, "ci/pytest.ini": settings + "addopts = -k 'not coupon'\n"})
+        self.expect_words("tests", "HOLD", "BASE_TEST_GONE", PYTEST_ADDOPTS=f"-c '{(self.repo.resolve() / 'ci' / 'pytest.ini').as_posix()}'")
+
+    def test_a_command_that_reaches_no_test_of_the_base_tells_when_one_changed(self) -> None:
+        self.commit({"cart.py": FIXED, "pytest.ini": "[pytest]\nmarkers =\n    smoke: quick\n"})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"tests/test_cart.py": None, "checks/test_cart.py": TESTS})
+        self.expect_words("checks", "PASS", "BASE_HAS_NO_TESTS")
+        for edited in (TESTS.replace("== 7", "== 10"), TESTS.split("def test_coupon")[0]):  # a new expectation, and a test that did not move along
+            self.commit({"cart.py": CART, "checks/test_cart.py": edited})
+            self.assertIn("in a copy, the command does not run some tests of the base", self.expect_words("checks", "REVIEW", "BASE_NOT_COMPARED"))
+        marked = "import pytest\n" + TESTS.replace("def test_plain", "@pytest.mark.smoke\ndef test_plain")
+        self.commit({"cart.py": FIXED, "tests/test_cart.py": marked, "checks/test_cart.py": None})
+        self.expect_words("-m smoke", "PASS", "BASE_HAS_NO_TESTS")
+        off = marked.replace("def test_coupon", "@pytest.mark.smoke\n@pytest.mark.skip\ndef test_coupon")
+        for edited in (marked.split("def test_coupon")[0], off):  # a test that is gone from a file that the command runs, and one that is switched off
+            self.commit({"cart.py": CART, "tests/test_cart.py": edited})
+            self.expect_words("-m smoke", "REVIEW", "BASE_NOT_COMPARED")
+
+    def test_a_changed_test_that_no_copy_runs_is_no_pass(self) -> None:
+        # Jest compares its words with full paths, and other tools ask Git for the files. So the project can run more tests than a copy.
+        pick = "import os, sys, pytest\nfound = ['tests/test_more.py', *['tests/test_cart.py'] * os.path.exists('.git')]\nsys.exit(pytest.main(['-q', *found]))\n"
+        self.commit({"cart.py": FIXED, "pick.py": pick, "tests/test_more.py": "def test_more():\n    pass\n"})
+        git(self.repo, "tag", "-f", "base")
+        run = {"command": f'"{Path(sys.executable).as_posix()}" pick.py', "AO_TEST_REPORT": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+        self.commit({"cart.py": CART, "tests/test_cart.py": TESTS.replace("== 7", "== 10")})
+        self.assertIn("in a copy, the command does not run some tests of the base", self.expect("REVIEW", "BASE_NOT_COMPARED", 1, **run))
+        self.commit({"cart.py": FIXED, "tests/test_cart.py": TESTS + "\n\ndef test_new():\n    assert total([1]) == 1\n"})
+        self.expect("PASS", "", 0, **run)
+
+    def test_a_new_file_counts_by_what_it_holds(self) -> None:
+        one = "from cart import total\n\n\ndef test_one():\n    assert total([5, 5], coupon=3) == 7\n"
+        self.commit({"pytest.ini": "[pytest]\npython_files = tests.py test_*.py\n"})
+        git(self.repo, "tag", "-f", "base")
+        self.commit({"cart.py": FIXED, "coupons/tests.py": one})
+        self.assertIn("| New or edited tests that fail without this change | 1 of 1 |", self.expect_words("", "PASS", ""))
+        # New code that the command names stays with the change, because other code needs it.
+        extra = "def twice(n):\n    return 2 * n\n\n\ndef test_twice():\n    assert twice(2) == 4\n"
+        self.commit({"coupons/tests.py": None, "extra.py": extra, "cart.py": "from extra import twice\n\n\n" + FIXED})
+        self.expect_words("extra.py tests", "PASS", "")
 
     def test_a_file_that_does_not_import_hides_no_other_when_the_project_writes_the_report(self) -> None:
         old = "from old import legacy\n\n\ndef test_legacy():\n    assert legacy(1) == 1\n"
