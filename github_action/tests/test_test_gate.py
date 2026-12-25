@@ -62,7 +62,7 @@ for path in sorted((root / "tests").glob("test_*.py")):
 if "--no-report" not in sys.argv:
     (root / "report.xml").write_text("<testsuites><testsuite>" + "".join(
         f"<testcase classname={quoteattr(c)} name={quoteattr(n)}>{b}</testcase>" for c, n, b in cases
-    ) + "</testsuite></testsuites>")
+    ) + "</testsuite></testsuites>", encoding="utf-8")
 sys.exit(failed and "--exit-zero" not in sys.argv)
 '''
 CART = "def total(prices, coupon=0):\n    return sum(prices)\n\n\ndef label(n):\n    return f'{n} items'\n"
@@ -703,7 +703,7 @@ class Policy(GateCase):
 
     def test_a_command_that_finds_no_test_in_a_copy_is_not_a_pass(self) -> None:
         # jest --changedSince asks Git which tests to run, and a copy has no Git.
-        runner = RUNNER.replace('.glob("test_*.py")', '.glob("test_*.py" if (root / ".git").exists() else " ")')
+        runner = RUNNER.replace('.glob("test_*.py")', '.glob("test_*.py" if (root / ".git").exists() else "none")')
         self.commit({"run_tests.py": runner, "cart.py": FIXED})
         git(self.repo, "tag", "-f", "base")
         self.commit({"cart.py": CART, "tests/test_cart.py": TESTS.replace("== 7", "== 10")})
