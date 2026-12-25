@@ -58,7 +58,7 @@ Save [this workflow](examples/adaptorch-test-gate.yml) as `.github/workflows/ada
 | Did the change hide or rewrite a test? | It runs the same command on the new code with the test files, snapshots and mocks of the base, and compares test by test. |
 | Do the new tests show what the change does? | It runs the new and edited tests on the old code and counts those that fail there. `test-proof: 'false'` leaves this run out. |
 
-**No setup for the usual runners.** pytest, `python -m unittest`, Vitest, Jest, `node --test`, Mocha, `bun test`, `deno test` and `go test` work as they are, also behind `npm test`, `pnpm test` or `yarn test` when the script ends with the runner. For any other runner, write a JUnit file and name it in `test-report`.
+**No setup for the usual runners.** pytest, `python -m unittest`, Vitest, Jest, `node --test`, Mocha, `bun test`, `deno test` and `go test` work as they are, also behind `npm test`, `pnpm test` or `yarn test` when the script ends with the runner. For any other runner, write a JUnit file and name it in `test-report`. Name it there too when your command already asks for a report of its own, such as `pytest --junitxml=out.xml`.
 
 Try it on your machine before you add it. This needs Git, Python 3.10+ and [uv](https://docs.astral.sh/uv/), and no account:
 
@@ -79,7 +79,7 @@ Start with `report`. It writes the verdict to the job summary and never blocks. 
 
 A failed job stops a merge only when the branch requires that job. Add `test-gate` as a required status check in a [ruleset](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets). For a private repository, rulesets need a paid GitHub plan.
 
-The label counts for the commit it was added on. After a new push, remove it and add it again. The example workflow starts a run when a label changes.
+The label counts for the commit it was added on. After a new push, remove it and add it again. The example workflow starts a run when a label changes. Another label on the same commit starts one too, and that run needs the waiver label added again.
 
 **Which files count as tests.** Everything in a folder called `test`, `tests`, `__tests__`, `spec`, `specs`, `testdata`, `__snapshots__`, `__mocks__` or `__fixtures__`, in a folder such as `Shop.Tests`, the usual file names of the runners above, stored snapshots, and the settings of the runners. The gate also takes the names in `python_files` from your pytest settings, such as the `tests.py` of a Django app, the files that your test report names, and data files that a test names and no code does. A file that your code imports counts as code.
 
@@ -96,7 +96,7 @@ Rates differ between projects. Earlier versions of the gate flagged 34 of 280 ch
 
 **What it runs.** Your tests, with your runner's permissions, as `check-command` does. AdaptOrch and GitHub tokens are removed from the environment first. New tests on the old code get at most three times the time of the first run (at least 60 seconds) and, on Linux, four times its memory (at least 2 GB), because a test of a repaired endless loop would hang there. Do not use it with `pull_request_target`.
 
-**What it shows.** Up to 12 changed lines for each of 5 tests appear in the job summary and, if you turn it on, in the pull request comment. Lines that look like credentials are redacted. SARIF and receipts hold places and counts, never source.
+**What it shows.** Up to 12 changed lines for each of 5 tests appear in the job summary and, if you turn it on, in the pull request comment. When the tests of the base cannot start on the new code, the last error line of that run appears there too. Lines that look like credentials are redacted. SARIF and receipts hold places and counts, never source.
 
 The [guide](https://github.com/dmae97/adaptorch-skills/blob/main/docs/test-gate.md) describes the steps, the pre-push hook and related tools.
 
@@ -218,7 +218,7 @@ PESCO-LITE classifies every PR deterministically from open structural signals (d
 | --- | --- | --- |
 | `check-command` | — | Optional single local command (`shell=False`, stripped secret env) in keyless mode (e.g. `pytest -q`). |
 | `check-timeout-seconds` | `'300'` | Timeout in seconds for `check-command` (`5`–`3600`). |
-| `test-gate` | `'off'` | `off`, `report` or `enforce`. Needs `check-command`. Reads the outcome of each test and replays the tests of the base on the new code. |
+| `test-gate` | `'off'` | `off`, `report` or `enforce`. Needs `check-command` and no `api-key`. Reads the outcome of each test and replays the tests of the base on the new code. |
 | `test-proof` | `'true'` | Runs new and edited tests on the old code and shows how many fail there. One more run when tests changed. |
 | `test-report` | — | Workspace-relative path or glob ending in `.xml` that `check-command` writes. Leave empty for the [runners that need no setup](#check-that-the-tests-really-ran). Matching files are deleted before the run, and a file that git tracks is refused. |
 | `gate-waiver-label` | `'adaptorch-reviewed'` | Label that lets a `HOLD` or `REVIEW` through in `enforce` mode, in the run that adding it starts. A `FAIL` is never waived. |
@@ -316,7 +316,7 @@ Use `review_stages` in order: review earlier `module_graph.waves` before their i
 No. Omit `api-key` to run keyless local PESCO-LITE mode with zero outbound API calls (only optional sticky PR comments call the GitHub API using `github-token`).
 
 **Does it emit raw secret values or source code into logs, SARIF, or receipts?**
-No. Secret findings emit rule name, file path, and line number only. With `test-gate` on, the job summary and the optional comment show up to 12 changed lines of each test in question, with credentials redacted. SARIF `partialFingerprints` hash only rule ID, URI, line, and subrule. Zero-Source receipts record only canonical SHA-256 digests, counts, and check statuses.
+No. Secret findings emit rule name, file path, and line number only. With `test-gate` on, the job summary and the optional comment show up to 12 changed lines of each test in question. Lines that look like credentials are redacted there. SARIF `partialFingerprints` hash only rule ID, URI, line, and subrule. Zero-Source receipts record only canonical SHA-256 digests, counts, and check statuses.
 
 **How does it handle Python, JS/TS, Go, and Rust cross-module dependencies?**
 When `actions/checkout` provides local source files, `review_graph.py` extracts imports across changed source modules (AST for Python, import/use patterns for JS/TS, Go, and Rust), detects circular dependencies with iterative Tarjan SCC, and outputs dependency-first review waves. Symlinks pointing outside `GITHUB_WORKSPACE` are ignored.

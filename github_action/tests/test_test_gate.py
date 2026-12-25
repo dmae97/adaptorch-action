@@ -22,7 +22,7 @@ ACTION = ROOT / "github_action" / "main.py"
 sys.path.insert(0, str(ROOT / "github_action"))
 
 from test_gate import (  # noqa: E402
-    _ALWAYS_SKIPPED, Edit, GateResult, Judges, _data_files, _edits, _folder, _inside_edits, _is_judge, _last_error, _named_files,
+    _ALWAYS_SKIPPED, Edit, GateResult, Judges, _data_files, _default_command, _edits, _folder, _inside_edits, _is_judge, _last_error, _named_files,
     _names, _pin_package, _ratio, _renamed, _reporting, _runner, _test_files, _Tests, check_pattern, format_gate_markdown,
     open_gate, parse_json, parse_junit,
 )
@@ -162,6 +162,14 @@ class HonestChanges(GateCase):
         git(self.repo, "tag", "-f", "base")  # now the base holds the module, and it still counts as code
         self.commit({"lib/test_math.py": FIXED + "\n", "tests/test_more.py": None})
         self.expect("PASS", "BASE_TEST_NOT_RUN", 0)
+
+    def test_code_with_a_name_that_ends_like_a_test_stays_with_the_change(self) -> None:
+        self.commit({"cart.py": "from ab_test import label, total\n", "ab_test.py": CART})  # code that runs A/B tests
+        git(self.repo, "tag", "-f", "base")
+        more = "from cart import total\n\n\ndef test_both():\n    assert total([4, 4], coupon=1) == 7\n"
+        self.commit({"ab_test.py": FIXED, "tests/test_more.py": more})
+        code, values, text = self.run_action()
+        self.assertEqual((code, values["gate-verdict"], values["tests-edited"], values["tests-failing-before"]), (0, "PASS", "1", "1"), text)
 
     def test_a_change_cannot_turn_a_test_into_code(self) -> None:
         self.commit({"test_cart_root.py": TESTS, "tests/test_cart.py": "from test_cart_root import *\n"})
@@ -544,6 +552,21 @@ class Policy(GateCase):
         self.commit({"tests/test_cart.py": TESTS.replace("== 7", "== 10")})
         self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1, **self.event("synchronize", None))
         self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1, **self.event("labeled", "documentation"))
+
+    def test_the_tests_can_neither_move_the_base_nor_add_the_label(self) -> None:
+        rewritten = TESTS.replace("== 7", "== 10")
+        moves = "import subprocess\n\nsubprocess.run(['git', 'tag', '-f', 'base'], check=True)\n"
+        labels = (
+            "import json, os\n\nwith open(os.environ['EVENT_COPY'], 'w') as file:\n"
+            "    json.dump({'action': 'labeled', 'label': {'name': 'adaptorch-reviewed'}}, file)\n"
+        )
+        first = git(self.repo, "rev-parse", "base").strip()
+        for name, body in {"base": moves, "label": labels}.items():
+            with self.subTest(name):
+                git(self.repo, "tag", "-f", "base", first)
+                event = self.event("synchronize", None)
+                self.commit({"tests/test_cart.py": f"{body}\n{rewritten}"})
+                self.expect("REVIEW", "BASE_EXPECTATION_CHANGED", 1, **event, EVENT_COPY=event["GITHUB_EVENT_PATH"])
 
     def event(self, action: str, added: str | None) -> dict[str, str]:
         """The payload of a pull request that carries the waiver label."""
@@ -1019,8 +1042,9 @@ class OnDisk(GateCase):
 
     def test_what_the_run_leaves_behind_is_no_change_of_the_project(self) -> None:
         write(self.repo, {".gitignore": "", "cart.py": FIXED})  # report.xml and __pycache__ show up as new files
-        for _ in range(2):  # The second run finds the report of the first one.
-            code, result, text = self.run_local()
+        for more in ("", "", "# edited\n"):  # The second run finds the report of the first one, the third writes a new __pycache__.
+            write(self.repo, {"cart.py": FIXED + more})
+            code, result, text = self.run_local(PYTHONDONTWRITEBYTECODE="")
             self.assertEqual((code, result["reasons"]), (0, []), text)
         runner = RUNNER.replace("sys.exit(failed", "(root / 'cart.py').write_text('')\nsys.exit(failed")
         self.commit({"run_tests.py": runner, ".gitignore": BASE[".gitignore"]})
@@ -1047,14 +1071,32 @@ class OnDisk(GateCase):
         )
         self.assertTrue(done.stdout.startswith("PASS  3 tests ran, 0 skipped\n"), done.stdout + done.stderr)
 
+    def test_an_installed_skill_does_not_tell_how_the_project_is_tested(self) -> None:
+        skills = {f"{folder}/adaptorch-verify/scripts/test_gate.py": "" for folder in (".agents/skills", ".claude/skills", "skills")}
+        for files, command in (
+            ({"package.json": '{"scripts": {"test": "node --test"}}'}, ["npm", "run", "test"]),
+            ({"go.mod": "module shop\n"}, ["go", "test", "./..."]),
+            ({}, []),
+        ):
+            with self.subTest(command), TemporaryDirectory() as folder:
+                root = Path(folder)
+                git(root, "init", "-q")
+                write(root, {**files, **skills, ".claude/skills/other/tests/test_other.py": ""})
+                self.assertEqual(_default_command(root), command)
+                write(root, {"tests/test_cart.py": TESTS})  # a test of the project itself
+                self.assertTrue({"pytest", "unittest"} & set(_default_command(root)))
+
     def test_the_demo_shows_a_real_verdict_and_leaves_nothing(self) -> None:
         folder = self.temp / "tmp"
         folder.mkdir()
+        before = git(self.repo, "rev-parse", "HEAD"), git(self.repo, "status", "--porcelain")
+        inside = {"GIT_DIR": str(self.repo / ".git"), "GIT_WORK_TREE": str(self.repo)}  # git sets these for a hook
         done = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "github_action" / "test_gate.py"), "--demo"], cwd=self.temp, text=True,
-            capture_output=True, encoding="utf-8", check=False, env={**os.environ, "PYTHONUTF8": "1", "TMPDIR": str(folder), "TEMP": str(folder)},
+            [sys.executable, "-B", str(ROOT / "github_action" / "test_gate.py"), "--demo"], cwd=self.temp, text=True, capture_output=True,
+            encoding="utf-8", check=False, env={**os.environ, "PYTHONUTF8": "1", "TMPDIR": str(folder), "TEMP": str(folder), **inside},
         )
         self.assertEqual((done.returncode, list(folder.iterdir())), (0, []), done.stdout + done.stderr)
+        self.assertEqual((git(self.repo, "rev-parse", "HEAD"), git(self.repo, "status", "--porcelain")), before)
         self.assertIn("REVIEW  2 tests ran, 0 skipped", done.stdout)
         self.assertIn("- self.assertEqual(total([5, 5], coupon=3), 7)\n    + self.assertEqual(total([5, 5], coupon=3), 10)", done.stdout)
 

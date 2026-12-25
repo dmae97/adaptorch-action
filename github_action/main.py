@@ -344,6 +344,8 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
                     timeout_seconds=check_timeout,
                 )
             else:
+                # The tests run code of this change, so what judges it is read before they start.
+                base_commit, waiver = resolve_base_commit(workspace_root(), diff_base_ref), _waiver_label()
                 with open_gate(
                     workspace_root(),
                     split_command(check_command),
@@ -360,11 +362,7 @@ def execute_pr_guard(values: dict[str, str], summary_holder: list[str]) -> None:
                         extra_env=settings,
                         argv=argv,
                     )
-                    gate = session.judge(
-                        check_outcome.exit_code,
-                        resolve_base_commit(workspace_root(), diff_base_ref),
-                        waiver=_waiver_label(),
-                    )
+                    gate = session.judge(check_outcome.exit_code, base_commit, waiver=waiver)
         except ValueError as exc:
             fail(str(exc))
 
@@ -589,6 +587,8 @@ def execute(values: dict[str, str], summary_holder: list[str]) -> None:
         execute_pr_guard(values, summary_holder)
         return
 
+    if (os.environ.get("AO_TEST_GATE", "").strip().lower() or "off") != "off":
+        fail("test-gate works without api-key only. Put the hosted run into a step of its own.")
     verification = os.environ.get("AO_VERIFICATION", "") or "report"
     include_git_diff = parse_bool("AO_INCLUDE_GIT_DIFF", default=False)
     diff_base_ref = os.environ.get("AO_DIFF_BASE_REF", "")

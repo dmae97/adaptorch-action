@@ -929,7 +929,7 @@ _SCRIPT_BLOCK = re.compile(r"(?:.*\.)?(?:describe|suite|context)(?:\.\w+)*\Z")
 _LITERAL = re.compile(r"([\"'`])((?:\\.|(?!\1).)+)\1")
 _PLACEHOLDER = re.compile(r"%[a-zA-Z#$%]|\$\{[^}]*\}|\$[\w.]+")
 _WORD = re.compile(r"\w+")
-_TEST_NAME = re.compile(r"[tT]est|Benchmark|Example|Fuzz")
+_TEST_WORD = re.compile(r"[tT]est|Benchmark|Example|Fuzz")
 # What a reader has to know to find the literals between backticks: comments, other literals and braces.
 _IN_CODE = re.compile(
     r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|[`{}]"
@@ -1193,7 +1193,7 @@ class _Tests:
                 index.blocks.update(places)
                 joined = _joined(places)
                 index.leads |= joined
-                if not isinstance(name, str) or _SCRIPT.search(suffix) or _TEST_NAME.match(name):
+                if not isinstance(name, str) or _SCRIPT.search(suffix) or _TEST_WORD.match(name):
                     index.tests.append((first, last))
                 if isinstance(name, str):
                     index.spans.setdefault(name, []).append((places, first, last))
@@ -1775,7 +1775,7 @@ def open_gate(
 _ANSWERS = {
     "COMMAND_FAILED": "The check command failed.",
     "REPORT_SHOWS_FAILURE": "The command exited 0, but its report shows a failed test.",
-    "NO_TEST_REPORT": "The command left no test report, so nobody knows whether a test ran.",
+    "NO_TEST_REPORT": "The command left no test report, so nobody knows whether a test ran. If it writes a JUnit file itself, name that file as the report.",
     "NO_TEST_EXECUTED": "No test ran. Every one was skipped, deselected or missing.",
     "BASE_TEST_GONE": "Tests that pass on the base do not pass on the new code, and this change no longer runs them.",
     "BASE_FAILURE_HIDDEN": "Tests that already failed still fail, and this change no longer runs them.",
@@ -1950,8 +1950,10 @@ def _default_base(root: Path) -> str:
 def _default_command(root: Path) -> list[str]:
     """The command that runs the tests of a usual project. Empty when nothing tells."""
     settings = "".join(_text(root / name) for name in _PYTEST_SETTINGS)
-    tracked = [PurePosixPath(name) for name in os.fsdecode(_git(root, "ls-files", "-co", "--exclude-standard", "-z")).split("\0")]
-    if "pytest" in settings or any(re.match(r"(?:conftest|test_.*|.*_test)\.py\Z", path.name) for path in tracked):
+    listed = [PurePosixPath(name) for name in os.fsdecode(_git(root, "ls-files", "-co", "--exclude-standard", "-z")).split("\0")]
+    # An installed skill, such as the one with this file, does not tell how the project is tested.
+    own = [path for path in listed if path.name != Path(__file__).name and not any(part.startswith(".") for part in path.parts[:-1])]
+    if "pytest" in settings or any(re.match(r"(?:conftest|test_.*|.*_test)\.py\Z", path.name) for path in own):
         for place in (".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"):
             if (root / place).is_file():
                 return [str(root / place), "-m", "pytest", "-q"]
@@ -2038,11 +2040,11 @@ def main(args: list[str] | None = None) -> int:
     parser.add_argument("--hook", action="store_true", help="run as a Claude Code Stop hook: exit 2 sends the agent back once")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- and then the command that runs your tests (default: found from the project)")
     options = parser.parse_args(args)
+    for name in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_WORK_TREE"):
+        os.environ.pop(name, None)  # Git sets these for a hook. They would lead each copy back to this repository.
     if options.demo:
         return _demo()
     argv = options.command[1:] if options.command[:1] == ["--"] else options.command
-    for name in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_WORK_TREE"):
-        os.environ.pop(name, None)  # Git sets these for a hook. They would lead each copy back to this repository.
     # An end from outside, such as the time limit of a hook, still removes the copies.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     started = time.monotonic()
@@ -2066,7 +2068,7 @@ def main(args: list[str] | None = None) -> int:
         # What the run itself adds, such as a report or a cache, is no change of the project.
         reports = {path.relative_to(root).as_posix() for path in root.glob(check_pattern(options.report) or " ")}
         listed = _git(root, "ls-files", "-o", "--exclude-standard", "-z").split(b"\0")
-        untracked = [name for name in listed if os.fsdecode(name) not in reports]
+        untracked = [name for name in listed if os.fsdecode(name) not in reports and not name.endswith(b".pyc")]
         before = _state(root, untracked)
         environment = _environment()
         with open_gate(

@@ -240,6 +240,14 @@ class ActionTest(unittest.TestCase):
         assert self.server is not None
         self.assertEqual([request[0] for request in self.server.requests], ["POST", "GET"])
 
+    def test_a_test_gate_that_a_hosted_run_would_ignore_is_refused(self) -> None:
+        self.start([])
+        process, _ = self.run_action(AO_TEST_GATE="enforce", AO_CHECK_COMMAND="pytest -q")
+        self.assertEqual(process.returncode, 1)
+        self.assertIn("test-gate works without api-key only", process.stderr)
+        assert self.server is not None
+        self.assertEqual(self.server.requests, [])
+
     def test_generated_idempotency_key_is_the_key_sent_on_submission(self) -> None:
         self.start([(201, {"run_id": "r1", "status": "QUEUED"}),
                     (200, {"run_id": "r1", "status": "SUCCEEDED"})])

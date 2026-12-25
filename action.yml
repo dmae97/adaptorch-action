@@ -20,7 +20,7 @@ inputs:
     required: false
     default: 'off'
   test-report:
-    description: Workspace-relative path or glob of the JUnit XML that check-command writes. Leave empty for pytest, Vitest, Jest, node --test, Mocha, bun test, deno test and go test, which need no setup.
+    description: Workspace-relative path or glob of the JUnit XML that check-command writes. Leave empty for pytest, Vitest, Jest, node --test, Mocha, bun test, deno test and go test, which need no setup. Name the file when check-command asks for one itself, such as pytest --junitxml=out.xml.
     required: false
   test-proof:
     description: Also run the new and edited tests of a change on the old code, and show how many of them fail without the change. Costs one more run of check-command when tests changed.
