@@ -1,15 +1,15 @@
 name: AdaptOrch PESCO-LITE PR Guard
-description: 'Check pull requests for secret patterns, missing test edits and workflow changes on the runner. No API key required.'
+description: 'Shows what a pull request did to its tests: how many ran, which it hid or rewrote. Flags likely secrets. No API key.'
 author: ClassicMate
 branding:
   icon: shield
   color: red
 inputs:
   api-key:
-    description: Optional AdaptOrch API key for hosted remote runs. Omit to run free keyless PESCO-LITE PR Guard, SARIF & Receipt mode.
+    description: Optional AdaptOrch API key for hosted runs. Leave it out to check the pull request on the runner.
     required: false
   check-command:
-    description: Optional local check command (shell=False, stripped secret env) in keyless PR Guard mode (e.g. pytest -q, npm test).
+    description: Optional command that runs on the runner without a shell, for example npm test or python -m pytest -q. AdaptOrch and GitHub tokens are removed from its environment. Other secrets of the job stay there.
     required: false
   check-timeout-seconds:
     description: Maximum wall-clock timeout in seconds for optional check-command (5 to 3600; default 300).
@@ -35,7 +35,7 @@ inputs:
     required: false
     default: 'true'
   fail-on-zero-tests:
-    description: Fail the workflow when executable source files change with zero test files updated in the PR diff.
+    description: Fail the workflow when source files change and no test file does.
     required: false
     default: 'false'
   max-pr-size:
@@ -50,7 +50,7 @@ inputs:
     description: Optional new workspace-relative path to write a SARIF 2.1.0 report for GitHub Code Scanning (zero raw secrets).
     required: false
   receipt-file:
-    description: Optional new workspace-relative path to write a verifiable Zero-Source execution receipt JSON (hashes and counts only).
+    description: Optional new workspace-relative path to write a JSON record of the run with the base ref, commit, counts, check states and hashes. It holds no source code and is not signed.
     required: false
   include-git-diff:
     description: When api-key is set, opt-in sanitized git diff collection attached to global_context for remote evaluation.
@@ -63,7 +63,7 @@ inputs:
     description: Optional comma- or newline-separated workspace-relative pathspecs to include in git diff.
     required: false
   diff-exclude:
-    description: Optional comma- or newline-separated glob patterns to exclude from diff_text (secret scanning still covers hunks).
+    description: Optional comma- or newline-separated glob patterns to leave out of the counts and the redacted diff. Added lines are still scanned for credentials.
     required: false
   diff-max-bytes:
     description: Maximum UTF-8 bytes of sanitized git diff to attach (1024 to 524288; default 12288 for hosted 16 KiB JSON limit).
