@@ -1,5 +1,5 @@
 name: AdaptOrch PESCO-LITE PR Guard
-description: 'Shows what a pull request did to its tests: how many ran, which it hid or rewrote. Flags likely secrets. No API key.'
+description: 'Shows whether a pull request hid or rewrote failing tests, and how many ran. Flags likely secrets. No API key.'
 author: ClassicMate
 branding:
   icon: shield

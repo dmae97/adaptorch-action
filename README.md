@@ -4,7 +4,7 @@
 
 [![GitHub release](https://img.shields.io/github/v/release/dmae97/adaptorch-action?style=flat-square&color=141414)](https://github.com/dmae97/adaptorch-action/releases) [![CI](https://img.shields.io/github/actions/workflow/status/dmae97/adaptorch-action/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/dmae97/adaptorch-action/actions/workflows/ci.yml)
 
-A GitHub Action for people who merge pull requests from coding agents such as Claude Code, Codex, Copilot and Grok Build. When a change touches tests, it runs your tests again with the test files of the base branch. It shows how many tests really ran, which ones the change hid, skipped or rewrote, and whether the new ones fail without the change. It also flags likely credentials, source edits without test edits, and risky workflow edits.
+A GitHub Action for people who merge pull requests from coding agents such as Claude Code, Codex, Copilot and Grok Build. When a change touches tests, it runs your tests again with the test files of the base branch. It shows how many tests really ran, which failing ones the change hid, skipped or rewrote, and whether the new ones fail without the change. It also flags likely credentials, source edits without test edits, and risky workflow edits.
 
 It runs on your runner and needs no AdaptOrch account, API key or model.
 
@@ -139,6 +139,7 @@ A `PASS` covers only the tests that ran. It does not prove that the change is co
 - a `check-command` that runs only part of the suite
 - changes to tests that share a file with the code, because the old tests cannot run without the old code. The exceptions are an old doctest, a Rust `mod tests` and an in-source test of Vitest: when one of these changes, the gate says `REVIEW` and shows it
 - a new test that is skipped from the start. The summary names it
+- an old test that the change deletes or skips although it would still pass. The verdict stays `PASS`, and a note says that such tests were not run
 
 Two numbers can be wrong. Parts of the project that the tests load from an installation, such as npm workspaces or compiled extensions, stay at the new code in every run, so a new test can read as passing on the old code. A new test that needs a file that Git ignores can read as one that fails without the change.
 
