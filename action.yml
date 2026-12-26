@@ -57,10 +57,10 @@ inputs:
     required: false
     default: 'false'
   diff-base-ref:
-    description: Optional git base ref for git diff (defaults to origin/${GITHUB_BASE_REF} on pull_request, event base SHA, or HEAD~1).
+    description: Optional git base ref for git diff, for example origin/release. Defaults to the base of the pull request, merge queue or push, or to HEAD~1, which covers only the changes since the commit before.
     required: false
   diff-paths:
-    description: Optional comma- or newline-separated workspace-relative pathspecs to include in git diff.
+    description: Optional comma- or newline-separated workspace-relative pathspecs to include in git diff. Every check sees only these paths. An entry cannot start with an exclamation mark.
     required: false
   diff-exclude:
     description: Optional comma- or newline-separated glob patterns to exclude from diff_text (secret scanning still covers hunks).

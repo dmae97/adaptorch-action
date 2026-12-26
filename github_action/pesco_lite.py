@@ -395,31 +395,32 @@ def evaluate_pesco_lite(
             )
         )
 
-    if bundle.shallow_clone or bundle.raw_truncated or secret_truncated or ci_hazards_truncated:
-        notes: list[str] = []
-        if bundle.shallow_clone:
-            notes.append("shallow clone (use actions/checkout fetch-depth: 0)")
-        if bundle.raw_truncated:
-            notes.append("raw diff exceeded 4 MiB scan cap (file list still checked via numstat)")
-        if secret_truncated:
-            notes.append(f"secret alert list capped at 25; total {secret_count}")
-        if ci_hazards_truncated:
-            notes.append(f"CI hazard list capped at 25; total {ci_hazards_count}")
-        checks.append(
-            PescoLiteCheck(
-                name="diff-integrity",
-                status="WARN",
-                detail="; ".join(notes),
-            )
+    notes: list[str] = []
+    if bundle.shallow_clone:
+        notes.append("shallow clone (use actions/checkout fetch-depth: 0)")
+    if bundle.raw_truncated:
+        notes.append("raw diff exceeded 4 MiB scan cap (file list still checked via numstat)")
+    if secret_truncated:
+        notes.append(f"secret alert list capped at 25; total {secret_count}")
+    if ci_hazards_truncated:
+        notes.append(f"CI hazard list capped at 25; total {ci_hazards_count}")
+    incomplete = bool(notes)
+    if bundle.paths_limited:
+        notes.append(f"only the paths in diff-paths scanned ({bundle.changed_files} changed file(s))")
+    if bundle.base_ref == "HEAD~1":
+        notes.append("only the changes since HEAD~1 scanned")
+    if not notes:
+        notes.append("full base-to-HEAD diff scanned")
+    if bundle.binary_files:
+        notes.append(f"{bundle.binary_files} binary file(s) not read")
+    detail = "; ".join(notes)
+    checks.append(
+        PescoLiteCheck(
+            name="diff-integrity",
+            status="WARN" if incomplete else "PASS",
+            detail=detail if incomplete else detail[0].upper() + detail[1:],
         )
-    else:
-        checks.append(
-            PescoLiteCheck(
-                name="diff-integrity",
-                status="PASS",
-                detail="Full base-to-HEAD diff scanned",
-            )
-        )
+    )
 
     if check_outcome is None:
         checks.append(
